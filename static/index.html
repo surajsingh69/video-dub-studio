@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Video Language Dubbing Studio</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" rel="stylesheet" />
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
+    body { font-family: 'Plus Jakarta Sans', sans-serif; background: #faf6ee; color: #1f2937; }
+    .card { background: #ffffff; border: 1px solid #e7dfd0; box-shadow: 0 2px 10px rgba(0,0,0,0.03); }
+    .num-badge { background: #facc15; color: #111827; font-weight: 800; }
+    .btn-choice { background: #ffffff; border: 1px solid #d6cfc2; box-shadow: 0 2px 0 #d6cfc2; transition: all .15s; }
+    .btn-choice.active { background: #facc15; border-color: #eab308; box-shadow: 0 2px 0 #ca8a04; font-weight: 700; }
+    .step-pill { border: 1px solid #e5e7eb; background: #ffffff; color: #6b7280; }
+    .step-pill.active { border-color: #0284c7; background: #f0f9ff; color: #0369a1; font-weight: 700; }
+    .step-pill.done { border-color: #16a34a; background: #f0fdf4; color: #15803d; font-weight: 700; }
+  </style>
+</head>
+<body class="min-h-screen py-8 px-4">
+  <main class="max-w-3xl mx-auto space-y-4">
+
+    <!-- Header -->
+    <div class="flex flex-wrap items-center justify-between gap-2 pb-1">
+      <div>
+        <h1 class="text-2xl font-extrabold text-gray-900">Video Language Dubbing Studio</h1>
+        <p class="text-sm text-gray-600">Upload any video and convert its speech into your preferred language</p>
+      </div>
+      <button onclick="toggleKeysDrawer()" class="text-xs font-bold px-3 py-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 border border-amber-300 text-amber-900 transition">
+        <i class="fas fa-key mr-1"></i> Manage Gemini Keys
+      </button>
+    </div>
+
+    <!-- Step 1: Upload Video -->
+    <section class="card rounded-2xl p-4 space-y-3">
+      <div class="flex items-center justify-between">
+        <div class="flex items-center gap-2.5">
+          <span class="num-badge w-6 h-6 rounded-md text-xs flex items-center justify-center">1</span>
+          <span class="font-bold text-gray-900">Upload your video</span>
+        </div>
+        <span id="uploadInfo" class="text-xs text-gray-500">MP4, MOV, MKV, WEBM</span>
+      </div>
+      <label class="block border-2 border-dashed border-amber-300 hover:border-amber-500 bg-amber-50/40 rounded-xl p-5 text-center cursor-pointer transition">
+        <i class="fas fa-cloud-arrow-up text-2xl text-amber-500 mb-1.5"></i>
+        <p id="uploadText" class="text-sm font-semibold text-gray-800">Click to choose a video file</p>
+        <p class="text-xs text-gray-500 mt-0.5">Processed locally on D: drive</p>
+        <input id="videoFileInput" type="file" accept="video/*" class="hidden" onchange="uploadSelectedVideo(this)" />
+      </label>
+    </section>
+
+    <!-- Step 2 & 3: Language + Voice -->
+    <section class="card rounded-2xl p-4 grid sm:grid-cols-2 gap-4">
+      <div class="space-y-2">
+        <div class="flex items-center gap-2.5">
+          <span class="num-badge w-6 h-6 rounded-md text-xs flex items-center justify-center">2</span>
+          <span class="font-bold text-gray-900">Convert to language</span>
+        </div>
+        <select id="targetLang" class="w-full rounded-xl border border-gray-300 px-3 py-2.5 text-sm font-medium bg-white focus:outline-none focus:border-amber-500">
+          <option value="hi" selected>Hindi (हिंदी)</option>
+          <option value="en">English</option>
+          <option value="ur">Urdu (اردو)</option>
+          <option value="ta">Tamil (தமிழ்)</option>
+          <option value="te">Telugu (తెలుగు)</option>
+          <option value="bn">Bengali (বাংলা)</option>
+          <option value="mr">Marathi (मराठी)</option>
+          <option value="es">Spanish (Español)</option>
+          <option value="fr">French (Français)</option>
+          <option value="ar">Arabic (العربية)</option>
+          <option value="ja">Japanese (日本語)</option>
+          <option value="ko">Korean (한국어)</option>
+          <option value="pt">Portuguese (Português)</option>
+          <option value="de">German (Deutsch)</option>
+        </select>
+      </div>
+
+      <div class="space-y-2">
+        <div class="flex items-center gap-2.5">
+          <span class="num-badge w-6 h-6 rounded-md text-xs flex items-center justify-center">3</span>
+          <span class="font-bold text-gray-900">Voice style</span>
+        </div>
+        <div class="flex gap-2">
+          <button type="button" id="genderMaleBtn" onclick="setGender('male')" class="btn-choice active flex-1 py-2 rounded-xl text-sm">Male</button>
+          <button type="button" id="genderFemaleBtn" onclick="setGender('female')" class="btn-choice flex-1 py-2 rounded-xl text-sm">Female</button>
+          <select id="voiceEngine" onchange="refreshKeys()" class="rounded-xl border border-gray-300 px-2.5 py-2 text-xs font-semibold bg-white">
+            <option value="edge" selected>Unlimited Free (Edge Neural • ∞)</option>
+            <option value="gemini">Gemini AI (Best • Auto-Fallback ∞)</option>
+          </select>
+        </div>
+      </div>
+    </section>
+
+    <!-- Step 4: Old sound in the back -->
+    <section class="card rounded-2xl p-4 space-y-2.5">
+      <div class="flex items-center justify-between">
+        <div class="flex items-center gap-2.5">
+          <span class="num-badge w-6 h-6 rounded-md text-xs flex items-center justify-center">4</span>
+          <span class="font-bold text-gray-900">Old sound in the back</span>
+        </div>
+        <span class="text-xs text-gray-500">Music and background noise</span>
+      </div>
+      <div class="flex gap-2.5">
+        <button type="button" id="bgKeepBtn" onclick="setBgMode('keep')" class="btn-choice active px-5 py-2 rounded-xl text-sm">Keep a little</button>
+        <button type="button" id="bgRemoveBtn" onclick="setBgMode('remove')" class="btn-choice px-5 py-2 rounded-xl text-sm">Remove it</button>
+      </div>
+    </section>
+
+    <!-- Gemini Keys Info Banner -->
+    <div class="bg-amber-50 border border-amber-200 rounded-xl px-4 py-2.5 text-xs text-amber-900 flex items-center justify-between gap-2">
+      <span><i class="fas fa-bolt text-amber-500 mr-1.5"></i><span id="keysBannerText">Checking Gemini keys... (Free Edge Neural fallback is always active)</span></span>
+      <button type="button" onclick="toggleKeysDrawer()" class="underline font-bold whitespace-nowrap">Add keys</button>
+    </div>
+
+    <!-- Keys Drawer -->
+    <section id="keysDrawer" class="hidden card rounded-2xl p-4 space-y-2.5">
+      <div class="flex items-center justify-between">
+        <span class="text-sm font-bold text-gray-900">Gemini API Keys (one per line)</span>
+        <a href="https://aistudio.google.com/apikey" target="_blank" class="text-xs text-sky-700 underline font-semibold">Get free key</a>
+      </div>
+      <textarea id="keysInput" rows="3" placeholder="AIzaSy...&#10;AIzaSy..." class="w-full rounded-xl border border-gray-300 p-2.5 text-xs font-mono focus:outline-none focus:border-amber-500"></textarea>
+      <div class="flex gap-2">
+        <button type="button" onclick="saveKeys()" class="bg-amber-400 hover:bg-amber-500 text-gray-900 font-bold px-4 py-2 rounded-xl text-xs">Save Keys</button>
+        <button type="button" onclick="toggleKeysDrawer()" class="bg-gray-100 hover:bg-gray-200 text-gray-700 font-semibold px-4 py-2 rounded-xl text-xs">Close</button>
+      </div>
+    </section>
+
+    <!-- Convert Button -->
+    <button type="button" id="startDubBtn" onclick="startDubbing()"
+      class="w-full bg-gradient-to-b from-sky-600 to-sky-700 hover:from-sky-500 hover:to-sky-600 text-white font-bold py-3.5 rounded-xl text-base shadow transition flex items-center justify-center gap-2">
+      <i class="fas fa-language"></i> <span id="startDubLabel">Convert Video Language</span>
+    </button>
+
+    <!-- 4-Step Progress Card -->
+    <section id="progressCard" class="hidden bg-sky-50/70 border border-sky-200 rounded-2xl p-4 space-y-3">
+      <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+        <div id="pill1" class="step-pill rounded-full px-3 py-1.5 flex items-center gap-1.5">
+          <span class="w-4 h-4 rounded-full bg-sky-600 text-white text-[10px] font-bold flex items-center justify-center">1</span>
+          <span class="truncate">Reading the sound</span>
+        </div>
+        <div id="pill2" class="step-pill rounded-full px-3 py-1.5 flex items-center gap-1.5">
+          <span class="w-4 h-4 rounded-full bg-gray-300 text-gray-700 text-[10px] font-bold flex items-center justify-center">2</span>
+          <span class="truncate">Listening &amp; translating</span>
+        </div>
+        <div id="pill3" class="step-pill rounded-full px-3 py-1.5 flex items-center gap-1.5">
+          <span class="w-4 h-4 rounded-full bg-gray-300 text-gray-700 text-[10px] font-bold flex items-center justify-center">3</span>
+          <span class="truncate">Making the new voice</span>
+        </div>
+        <div id="pill4" class="step-pill rounded-full px-3 py-1.5 flex items-center gap-1.5">
+          <span class="w-4 h-4 rounded-full bg-gray-300 text-gray-700 text-[10px] font-bold flex items-center justify-center">4</span>
+          <span class="truncate">Making your video</span>
+        </div>
+      </div>
+
+      <div class="w-full h-2.5 bg-sky-100 rounded-full overflow-hidden border border-sky-200">
+        <div id="progressBar" class="h-full bg-amber-400 transition-all duration-300" style="width: 5%"></div>
+      </div>
+
+      <div>
+        <p id="progressMsg" class="text-sm font-bold text-gray-900">Reading the sound of your video · 5%</p>
+        <p class="text-xs text-gray-600 mt-0.5">Keep this page open. Long videos take a few minutes.</p>
+      </div>
+    </section>
+
+    <!-- Result Card -->
+    <section id="resultCard" class="hidden card rounded-2xl p-4 space-y-3">
+      <div class="flex items-center justify-between">
+        <h3 class="font-bold text-gray-900 text-base flex items-center gap-2">
+          <i class="fas fa-circle-check text-green-600"></i> Your Dubbed Video is Ready
+        </h3>
+        <span id="resultSize" class="text-xs font-semibold text-gray-500"></span>
+      </div>
+      <video id="resultVideo" controls class="w-full max-h-[420px] rounded-xl bg-black"></video>
+      <a id="downloadLink" href="#" class="block text-center bg-amber-400 hover:bg-amber-500 text-gray-900 font-bold py-3 rounded-xl text-sm transition">
+        <i class="fas fa-download mr-1.5"></i> Download Dubbed MP4
+      </a>
+    </section>
+  </main>
+
+  <script>
+    let uploadedId = '';
+    let voiceGender = 'male';
+    let bgMode = 'keep';
+    let pollTimer = null;
+
+    function setGender(g) {
+      voiceGender = g;
+      document.getElementById('genderMaleBtn').classList.toggle('active', g === 'male');
+      document.getElementById('genderFemaleBtn').classList.toggle('active', g === 'female');
+    }
+
+    function setBgMode(m) {
+      bgMode = m;
+      document.getElementById('bgKeepBtn').classList.toggle('active', m === 'keep');
+      document.getElementById('bgRemoveBtn').classList.toggle('active', m === 'remove');
+    }
+
+    function toggleKeysDrawer() {
+      document.getElementById('keysDrawer').classList.toggle('hidden');
+    }
+
+    async function refreshKeys() {
+      try {
+        const res = await fetch('/api/keys/status');
+        const st = await res.json();
+        const engine = document.getElementById('voiceEngine').value;
+        if (engine === 'edge') {
+          document.getElementById('keysBannerText').innerText =
+            '∞ Unlimited generation active (Edge Neural) — dub unlimited videos with zero daily limits or API keys!';
+        } else {
+          document.getElementById('keysBannerText').innerText = st.count > 0
+            ? `About ${st.approx_calls} Gemini voice calls/day (${st.count} key${st.count > 1 ? 's' : ''}) — automatically falls back to ∞ Unlimited Edge Neural when quota runs out.`
+            : 'No Gemini keys added yet — will use ∞ Unlimited Edge Neural automatically (or add free Gemini keys for Gemini voices).';
+        }
+      } catch (e) {}
+    }
+
+    async function saveKeys() {
+      const keys = document.getElementById('keysInput').value;
+      const res = await fetch('/api/keys', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keys })
+      });
+      const data = await res.json();
+      alert(data.message || 'Saved');
+      await refreshKeys();
+      toggleKeysDrawer();
+    }
+
+    async function uploadSelectedVideo(input) {
+      const file = input.files[0];
+      if (!file) return;
+      document.getElementById('uploadText').innerText = `Uploading ${file.name}...`;
+      const res = await fetch('/api/dub/upload', {
+        method: 'POST',
+        headers: { 'X-Filename': file.name },
+        body: file
+      });
+      const data = await res.json();
+      if (!res.ok) return alert(data.detail || 'Upload failed');
+      uploadedId = data.upload_id;
+      document.getElementById('uploadText').innerText = `Ready: ${data.filename} (${data.duration}s • ${data.size_mb} MB)`;
+      document.getElementById('uploadInfo').innerText = 'Uploaded ✓';
+    }
+
+    function updateStagePills(stage, isDone) {
+      for (let i = 1; i <= 4; i++) {
+        const el = document.getElementById('pill' + i);
+        el.classList.remove('active', 'done');
+        if (isDone || i < stage) el.classList.add('done');
+        else if (i === stage) el.classList.add('active');
+      }
+    }
+
+    async function startDubbing() {
+      if (!uploadedId) return alert('Upload a video first.');
+      const btn = document.getElementById('startDubBtn');
+      btn.disabled = true;
+      document.getElementById('startDubLabel').innerText = 'Working...';
+      document.getElementById('resultCard').classList.add('hidden');
+      document.getElementById('progressCard').classList.remove('hidden');
+
+      const res = await fetch('/api/dub/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          upload_id: uploadedId,
+          target_lang: document.getElementById('targetLang').value,
+          voice_gender: voiceGender,
+          voice_engine: document.getElementById('voiceEngine').value,
+          bg_mode: bgMode
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        btn.disabled = false;
+        document.getElementById('startDubLabel').innerText = 'Convert Video Language';
+        return alert(data.detail || 'Failed to start dubbing');
+      }
+
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = setInterval(async () => {
+        const jr = await fetch(`/api/dub/jobs/${data.job_id}`);
+        if (!jr.ok) return;
+        const job = await jr.json();
+        const pct = job.progress || 0;
+        document.getElementById('progressBar').style.width = `${pct}%`;
+        document.getElementById('progressMsg').innerText = `${job.message || 'Processing'} · ${pct}%`;
+        updateStagePills(job.stage || 1, job.status === 'done');
+
+        if (job.status === 'done') {
+          clearInterval(pollTimer);
+          btn.disabled = false;
+          document.getElementById('startDubLabel').innerText = 'Convert Video Language';
+          document.getElementById('resultCard').classList.remove('hidden');
+          document.getElementById('resultVideo').src = job.download_url;
+          document.getElementById('downloadLink').href = `${job.download_url}?download=1`;
+          document.getElementById('resultSize').innerText = `${job.size_mb || ''} MB`;
+        } else if (job.status === 'error') {
+          clearInterval(pollTimer);
+          btn.disabled = false;
+          document.getElementById('startDubLabel').innerText = 'Convert Video Language';
+          alert(job.message || 'Dubbing failed');
+        }
+      }, 1200);
+    }
+
+    document.addEventListener('DOMContentLoaded', refreshKeys);
+  </script>
+</body>
+</html>

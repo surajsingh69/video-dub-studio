@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+uploads/
+outputs/
+cache/
+temp/
+gemini_keys.txt
+.env
