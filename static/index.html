@@ -52,6 +52,17 @@
         <p class="text-xs text-gray-500 mt-0.5">Processed locally on D: drive</p>
         <input id="videoFileInput" type="file" accept="video/*" class="hidden" onchange="uploadSelectedVideo(this)" />
       </label>
+      <div id="uploadProgWrap" class="hidden w-full h-2 bg-amber-100 rounded-full overflow-hidden">
+        <div id="uploadProgBar" class="h-full bg-amber-500 transition-all duration-150" style="width: 0%"></div>
+      </div>
+      <div class="flex gap-2 items-center pt-1">
+        <input id="localPathInput" type="text" placeholder="Instant 0s Load: paste local file path (e.g. D:\movies\video.mp4)"
+          class="flex-1 rounded-xl border border-gray-300 px-3 py-2 text-xs bg-white focus:outline-none focus:border-amber-500"
+          onkeydown="if(event.key==='Enter') loadLocalPath()" />
+        <button type="button" onclick="loadLocalPath()" class="bg-amber-100 hover:bg-amber-200 border border-amber-300 text-amber-900 font-bold px-3.5 py-2 rounded-xl text-xs whitespace-nowrap transition">
+          <i class="fas fa-bolt mr-1"></i> Instant Load
+        </button>
+      </div>
     </section>
 
     <!-- Step 2 & 3: Language + Voice -->
@@ -317,20 +328,62 @@
       toggleKeysDrawer();
     }
 
-    async function uploadSelectedVideo(input) {
-      const file = input.files[0];
-      if (!file) return;
-      document.getElementById('uploadText').innerText = `Uploading ${file.name}...`;
-      const res = await fetch('/api/dub/upload', {
+    async function loadLocalPath() {
+      const p = document.getElementById('localPathInput').value.trim();
+      if (!p) return;
+      document.getElementById('uploadText').innerText = 'Loading local video...';
+      const res = await fetch('/api/dub/local', {
         method: 'POST',
-        headers: { 'X-Filename': file.name },
-        body: file
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file_path: p })
       });
       const data = await res.json();
-      if (!res.ok) return alert(data.detail || 'Upload failed');
+      if (!res.ok) {
+        document.getElementById('uploadText').innerText = 'Click to choose a video file';
+        return alert(data.detail || 'File not found');
+      }
       uploadedId = data.upload_id;
-      document.getElementById('uploadText').innerText = `Ready: ${data.filename} (${data.duration}s • ${data.size_mb} MB)`;
-      document.getElementById('uploadInfo').innerText = 'Uploaded ✓';
+      document.getElementById('uploadText').innerText = `Ready (Instant): ${data.filename} (${data.duration}s • ${data.size_mb} MB)`;
+      document.getElementById('uploadInfo').innerText = 'Instant ✓';
+    }
+
+    function uploadSelectedVideo(input) {
+      const file = input.files[0];
+      if (!file) return;
+      const wrap = document.getElementById('uploadProgWrap');
+      const bar = document.getElementById('uploadProgBar');
+      wrap.classList.remove('hidden');
+      bar.style.width = '2%';
+
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/dub/upload', true);
+      xhr.setRequestHeader('X-Filename', file.name);
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable) {
+          const pct = Math.round((e.loaded / e.total) * 100);
+          const loadedMb = (e.loaded / (1024 * 1024)).toFixed(1);
+          const totalMb = (e.total / (1024 * 1024)).toFixed(1);
+          bar.style.width = `${pct}%`;
+          document.getElementById('uploadText').innerText = `Uploading ${file.name}... ${pct}% (${loadedMb} / ${totalMb} MB)`;
+        }
+      };
+      xhr.onload = () => {
+        wrap.classList.add('hidden');
+        try {
+          const data = JSON.parse(xhr.responseText);
+          if (xhr.status >= 200 && xhr.status < 300) {
+            uploadedId = data.upload_id;
+            document.getElementById('uploadText').innerText = `Ready: ${data.filename} (${data.duration}s • ${data.size_mb} MB)`;
+            document.getElementById('uploadInfo').innerText = 'Uploaded ✓';
+          } else {
+            alert(data.detail || 'Upload failed');
+          }
+        } catch (err) {
+          alert('Upload failed');
+        }
+      };
+      xhr.onerror = () => { wrap.classList.add('hidden'); alert('Upload error'); };
+      xhr.send(file);
     }
 
     function updateStagePills(stage, isDone) {

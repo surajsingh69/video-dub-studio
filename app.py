@@ -9,6 +9,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import wave
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -43,6 +44,7 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 JOBS: Dict[str, dict] = {}
 UPLOADS_META: Dict[str, str] = {}
+UPLOADS_PATHS: Dict[str, Path] = {}
 _WHISPER_MODEL = None
 
 LANG_CONFIG = {
@@ -358,13 +360,20 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
             seg["translated"] = tr
         job["segments"] = segments[:15]
 
-        # Stage 3: Making the new voice
-        job.update({"stage": 3, "progress": 55, "message": "Making the new dubbed voice..."})
-        seg_files: List[tuple] = []
+        # Stage 3: Making the new voice (parallelized 6x for fast long-video rendering)
+        job.update({"stage": 3, "progress": 55, "message": "Making the new dubbed voice (6x parallel)..."})
         key_idx_ref = [0]
         total_segs = len(segments)
+        seg_results: Dict[int, tuple] = {}
 
-        for idx, seg in enumerate(segments):
+        def _wav_dur(wp: Path) -> float:
+            try:
+                with wave.open(str(wp), "rb") as w:
+                    return w.getnframes() / float(w.getframerate() or 48000)
+            except Exception:
+                return 1.0
+
+        def _synth_one(idx: int, seg: dict):
             seg_wav = work_dir / f"seg_{idx:03d}.wav"
             used_gemini = False
             if req.voice_engine == "gemini" and keys:
@@ -372,9 +381,8 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
             if not used_gemini:
                 tts_edge_segment(seg["translated"], req.target_lang, req.voice_gender, seg_wav)
 
-            # Time-fit dubbed line gently (up to 1.45x) so it stays synced without overlapping the next line
             slot = max(0.8, (segments[idx + 1]["start"] - seg["start"] - 0.08) if idx + 1 < total_segs else (duration - seg["start"]))
-            seg_dur = probe_media(seg_wav)["duration"] or 1.0
+            seg_dur = _wav_dur(seg_wav)
             if seg_dur > slot:
                 tempo = min(1.45, seg_dur / slot)
                 fitted = work_dir / f"seg_{idx:03d}_fit.wav"
@@ -383,10 +391,19 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
                     check=True,
                 )
                 seg_wav = fitted
+            return idx, seg["start"], seg_wav
 
-            seg_files.append((seg["start"], seg_wav))
-            pct = 55 + int(((idx + 1) / total_segs) * 25)
-            job.update({"progress": pct, "message": f"Making new voice ({idx + 1}/{total_segs})..."})
+        done_cnt = 0
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futs = [pool.submit(_synth_one, i, s) for i, s in enumerate(segments)]
+            for fut in as_completed(futs):
+                i, st, sw = fut.result()
+                seg_results[i] = (st, sw)
+                done_cnt += 1
+                pct = 55 + int((done_cnt / total_segs) * 25)
+                job.update({"progress": pct, "message": f"Making new voice ({done_cnt}/{total_segs})..."})
+
+        seg_files = [seg_results[i] for i in range(total_segs)]
 
         # Stage 4: Making your video (streaming 48kHz PCM timeline - works for 1000+ segments / long videos)
         job.update({"stage": 4, "progress": 84, "message": "Assembling voice timeline & mixing video..."})
@@ -417,6 +434,7 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
                 wf.writeframes(b"\x00" * ((total_frames - cursor_frames) * bytes_per_frame))
 
         final_audio = work_dir / "final_audio.wav"
+        norm_af = "loudnorm=I=-14:TP=-1.5:LRA=11" if duration <= 180 else "alimiter=limit=0.95,volume=1.15"
         if req.bg_mode == "keep":
             # Strip center-channel original vocals (stereotools=mlev=0.05) while keeping stereo music/ambience softly ducked
             bg_filter = (
@@ -425,7 +443,7 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
                 f"apad=whole_dur={duration:.3f},atrim=0:{duration:.3f}[bg];"
                 f"[1:a]aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[vo_sc][vo_mix];"
                 "[bg][vo_sc]sidechaincompress=threshold=0.015:ratio=8:attack=50:release=400[bg_d];"
-                "[bg_d][vo_mix]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11[aout]"
+                f"[bg_d][vo_mix]amix=inputs=2:duration=first:normalize=0,{norm_af}[aout]"
             )
             subprocess.run(
                 [
@@ -435,17 +453,17 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
                     "-ar", "48000", "-ac", "2", str(final_audio),
                 ],
                 check=True,
-                timeout=120,
+                timeout=180,
             )
         else:
             subprocess.run(
                 [
                     "ffmpeg", "-y", "-v", "error", "-i", str(voice_track),
-                    "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
+                    "-af", norm_af,
                     "-ar", "48000", "-ac", "2", str(final_audio),
                 ],
                 check=True,
-                timeout=60,
+                timeout=120,
             )
 
         job.update({"progress": 94, "message": "Rendering final MP4..."})
@@ -578,6 +596,7 @@ async def upload_video(request: Request):
 
     meta = probe_media(dest)
     UPLOADS_META[upload_id] = safe_name
+    UPLOADS_PATHS[upload_id] = dest
     return {
         "upload_id": upload_id,
         "filename": safe_name,
@@ -587,12 +606,34 @@ async def upload_video(request: Request):
     }
 
 
+@app.post("/api/dub/local")
+async def load_local_video(request: Request):
+    """Instant 0-second load for local video files on disk without browser upload."""
+    body = await request.json()
+    p = Path((body.get("file_path") or "").strip().strip('"'))
+    if not p.exists() or not p.is_file():
+        raise HTTPException(status_code=404, detail="Local video file not found.")
+    upload_id = uuid.uuid4().hex[:10]
+    meta = probe_media(p)
+    UPLOADS_META[upload_id] = p.name
+    UPLOADS_PATHS[upload_id] = p
+    return {
+        "upload_id": upload_id,
+        "filename": p.name,
+        "file_path": str(p),
+        "duration": round(meta["duration"], 2),
+        "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+    }
+
+
 @app.post("/api/dub/start")
 async def start_dub(req: StartDubRequest):
-    matches = list(UPLOADS_DIR.glob(f"{req.upload_id}.*"))
-    if not matches:
-        raise HTTPException(status_code=404, detail="Uploaded video not found.")
-    src_path = matches[0]
+    src_path = UPLOADS_PATHS.get(req.upload_id)
+    if not src_path or not src_path.exists():
+        matches = list(UPLOADS_DIR.glob(f"{req.upload_id}.*"))
+        if not matches:
+            raise HTTPException(status_code=404, detail="Uploaded video not found.")
+        src_path = matches[0]
 
     job_id = uuid.uuid4().hex[:10]
     JOBS[job_id] = {
