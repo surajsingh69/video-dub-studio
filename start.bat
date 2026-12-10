@@ -12,10 +12,19 @@ if not exist "%TEMP%" mkdir "%TEMP%"
 if not exist "%HF_HOME%" mkdir "%HF_HOME%"
 if not exist "%TORCH_HOME%" mkdir "%TORCH_HOME%"
 
+set "PY=python"
+if exist "C:\Users\ACER\AppData\Local\Programs\Python\Python314\python.exe" (
+    set "PY=C:\Users\ACER\AppData\Local\Programs\Python\Python314\python.exe"
+)
+
 echo ============================================================
 echo   Starting Video Dubbing Studio (D: Drive)
 echo   URL: http://127.0.0.1:8001
 echo ============================================================
-start "" http://127.0.0.1:8001
-python app.py
+start "" cmd /c "timeout /t 3 /nobreak >nul && start http://127.0.0.1:8001"
+"%PY%" "%~dp0app.py"
+if errorlevel 1 (
+    echo.
+    echo [ERROR] Server exited with an error. Check the message above.
+)
 pause
