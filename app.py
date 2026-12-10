@@ -8,13 +8,16 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+import wave
 from pathlib import Path
 from typing import Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+
+import youtube_uploader
 
 BASE_DIR = Path(__file__).resolve().parent
 UPLOADS_DIR = BASE_DIR / "uploads"
@@ -39,6 +42,7 @@ app = FastAPI(title="Video Dubbing Studio")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 JOBS: Dict[str, dict] = {}
+UPLOADS_META: Dict[str, str] = {}
 _WHISPER_MODEL = None
 
 LANG_CONFIG = {
@@ -80,7 +84,10 @@ def get_whisper_model():
 
         model_dir = CACHE_DIR / "whisper"
         model_dir.mkdir(parents=True, exist_ok=True)
-        _WHISPER_MODEL = WhisperModel("tiny", device="cpu", compute_type="int8", download_root=str(model_dir))
+        try:
+            _WHISPER_MODEL = WhisperModel("base", device="cpu", compute_type="int8", download_root=str(model_dir))
+        except Exception:
+            _WHISPER_MODEL = WhisperModel("tiny", device="cpu", compute_type="int8", download_root=str(model_dir))
     return _WHISPER_MODEL
 
 
@@ -88,9 +95,26 @@ class StartDubRequest(BaseModel):
     upload_id: str
     target_lang: str = "hi"
     voice_gender: str = "male"  # male | female
-    voice_engine: str = "gemini"  # gemini | edge
+    voice_engine: str = "edge"  # edge | gemini
     bg_mode: str = "keep"  # keep | remove
     burn_subtitles: bool = False
+    auto_upload_youtube: bool = False
+    yt_privacy: str = "private"
+    publish_at: str = ""  # Optional ISO UTC timestamp for scheduled publishing
+
+
+class YouTubeConfigRequest(BaseModel):
+    client_id: str = ""
+    client_secret: str = ""
+
+
+class UploadYouTubeRequest(BaseModel):
+    title: str = ""
+    description: str = ""
+    tags: str = ""
+    thumb_text: str = ""
+    privacy_status: str = "private"
+    publish_at: str = ""
 
 
 def probe_media(path: Path) -> dict:
@@ -114,54 +138,64 @@ def probe_media(path: Path) -> dict:
 
 
 def translate_segments_batch(segments: List[dict], target_lang: str, keys: List[str]) -> List[str]:
-    """Translate timed speech segments using Gemini (natural dubbing) or Google Translate fallback."""
+    """Translate timed speech segments in chunks of 25 using Gemini or Google Translate fallback."""
     lang_name = LANG_CONFIG.get(target_lang, {}).get("name", "Hindi")
     texts = [s["text"].strip() for s in segments]
     if not texts:
         return []
 
-    if keys:
-        prompt = (
-            f"Translate each numbered line naturally into spoken {lang_name} suitable for video dubbing "
-            f"(keep roughly similar speaking length, preserve emotion, return ONLY a JSON array of strings in exact order):\n"
-            + json.dumps(texts, ensure_ascii=False)
-        )
-        body = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"responseMimeType": "application/json"},
-        }
-        for key in keys:
+    def _google_translate_chunk(chunk: List[str]) -> List[str]:
+        out: List[str] = []
+        for t in chunk:
             try:
+                qs = urllib.parse.urlencode({"client": "gtx", "sl": "auto", "tl": target_lang, "dt": "t", "q": t})
                 req = urllib.request.Request(
-                    "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
-                    data=json.dumps(body).encode("utf-8"),
-                    headers={"Content-Type": "application/json", "x-goog-api-key": key},
+                    f"https://translate.googleapis.com/translate_a/single?{qs}",
+                    headers={"User-Agent": "Mozilla/5.0"},
                 )
-                with urllib.request.urlopen(req, timeout=45) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                raw_txt = data["candidates"][0]["content"]["parts"][0]["text"]
-                parsed = json.loads(raw_txt)
-                if isinstance(parsed, list) and len(parsed) == len(texts):
-                    return [str(x).strip() for x in parsed]
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    arr = json.loads(resp.read().decode("utf-8"))
+                translated = "".join(c[0] for c in arr[0] if c and c[0])
+                out.append(translated.strip() or t)
             except Exception:
-                continue
+                out.append(t)
+        return out
 
-    # Free Google Translate fallback
-    out: List[str] = []
-    for t in texts:
-        try:
-            qs = urllib.parse.urlencode({"client": "gtx", "sl": "auto", "tl": target_lang, "dt": "t", "q": t})
-            req = urllib.request.Request(
-                f"https://translate.googleapis.com/translate_a/single?{qs}",
-                headers={"User-Agent": "Mozilla/5.0"},
+    results: List[str] = []
+    batch_size = 25
+    for start_idx in range(0, len(texts), batch_size):
+        chunk = texts[start_idx : start_idx + batch_size]
+        translated_chunk = None
+        if keys:
+            prompt = (
+                f"Translate each line naturally into spoken {lang_name} suitable for video dubbing "
+                f"(keep roughly similar speaking length, preserve emotion, return ONLY a JSON array of {len(chunk)} strings in exact order):\n"
+                + json.dumps(chunk, ensure_ascii=False)
             )
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                arr = json.loads(resp.read().decode("utf-8"))
-            translated = "".join(chunk[0] for chunk in arr[0] if chunk and chunk[0])
-            out.append(translated.strip() or t)
-        except Exception:
-            out.append(t)
-    return out
+            body = {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"responseMimeType": "application/json"},
+            }
+            for key in keys:
+                try:
+                    req = urllib.request.Request(
+                        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+                        data=json.dumps(body).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "x-goog-api-key": key},
+                    )
+                    with urllib.request.urlopen(req, timeout=45) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    raw_txt = data["candidates"][0]["content"]["parts"][0]["text"]
+                    parsed = json.loads(raw_txt)
+                    if isinstance(parsed, list) and len(parsed) == len(chunk):
+                        translated_chunk = [str(x).strip() or orig for x, orig in zip(parsed, chunk)]
+                        break
+                except Exception:
+                    continue
+        if translated_chunk is None:
+            translated_chunk = _google_translate_chunk(chunk)
+        results.extend(translated_chunk)
+    return results
 
 
 def tts_gemini_segment(text: str, target_lang: str, gender: str, keys: List[str], key_idx_ref: List[int], out_wav: Path) -> bool:
@@ -335,14 +369,14 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
             if not used_gemini:
                 tts_edge_segment(seg["translated"], req.target_lang, req.voice_gender, seg_wav)
 
-            # Time-fit dubbed line gently so it stays synced to original window
-            slot = max(0.8, (segments[idx + 1]["start"] - seg["start"] - 0.1) if idx + 1 < total_segs else (duration - seg["start"]))
+            # Time-fit dubbed line gently (up to 1.45x) so it stays synced without overlapping the next line
+            slot = max(0.8, (segments[idx + 1]["start"] - seg["start"] - 0.08) if idx + 1 < total_segs else (duration - seg["start"]))
             seg_dur = probe_media(seg_wav)["duration"] or 1.0
-            if seg_dur > slot and seg_dur / slot <= 1.35:
-                tempo = min(1.35, seg_dur / slot)
+            if seg_dur > slot:
+                tempo = min(1.45, seg_dur / slot)
                 fitted = work_dir / f"seg_{idx:03d}_fit.wav"
                 subprocess.run(
-                    ["ffmpeg", "-y", "-v", "error", "-i", str(seg_wav), "-af", f"atempo={tempo:.3f}", str(fitted)],
+                    ["ffmpeg", "-y", "-v", "error", "-i", str(seg_wav), "-af", f"atempo={tempo:.3f}", "-ar", "48000", "-ac", "2", str(fitted)],
                     check=True,
                 )
                 seg_wav = fitted
@@ -351,42 +385,33 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
             pct = 55 + int(((idx + 1) / total_segs) * 25)
             job.update({"progress": pct, "message": f"Making new voice ({idx + 1}/{total_segs})..."})
 
-        # Stage 4: Making your video
-        job.update({"stage": 4, "progress": 84, "message": "Mixing new voice & making your video..."})
+        # Stage 4: Making your video (streaming 48kHz PCM timeline - works for 1000+ segments / long videos)
+        job.update({"stage": 4, "progress": 84, "message": "Assembling voice timeline & mixing video..."})
         voice_track = work_dir / "voice_full.wav"
+        sr = 48000
+        bytes_per_frame = 4  # stereo 16-bit
+        cursor_frames = 0
+        total_frames = int(duration * sr)
 
-        # Place each dubbed segment at its exact timestamp using FFmpeg adelay + amix
-        if len(seg_files) == 1:
-            st_ms = max(0, int(seg_files[0][0] * 1000))
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-v", "error", "-i", str(seg_files[0][1]),
-                    "-af", f"adelay={st_ms}|{st_ms},apad=whole_dur={duration:.3f},atrim=0:{duration:.3f}",
-                    "-ar", "48000", "-ac", "2", str(voice_track),
-                ],
-                check=True,
-            )
-        else:
-            inputs = []
-            f_parts = []
-            labels = []
-            for i, (st, fpath) in enumerate(seg_files):
-                inputs.extend(["-i", str(fpath)])
-                ms = max(0, int(st * 1000))
-                f_parts.append(f"[{i}:a]adelay={ms}|{ms}[d{i}]")
-                labels.append(f"[d{i}]")
-            f_parts.append(
-                f"{''.join(labels)}amix=inputs={len(labels)}:normalize=0,apad=whole_dur={duration:.3f},atrim=0:{duration:.3f}[vout]"
-            )
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-v", "error", *inputs,
-                    "-filter_complex", ";".join(f_parts), "-map", "[vout]",
-                    "-ar", "48000", "-ac", "2", str(voice_track),
-                ],
-                check=True,
-                timeout=120,
-            )
+        with wave.open(str(voice_track), "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+
+            for st, fpath in seg_files:
+                target_frame = max(cursor_frames, int(max(0.0, st) * sr))
+                if target_frame > cursor_frames:
+                    gap_frames = target_frame - cursor_frames
+                    wf.writeframes(b"\x00" * (gap_frames * bytes_per_frame))
+                    cursor_frames = target_frame
+                with wave.open(str(fpath), "rb") as sf_in:
+                    pcm_data = sf_in.readframes(sf_in.getnframes())
+                    n_frames = len(pcm_data) // bytes_per_frame
+                    wf.writeframes(pcm_data)
+                    cursor_frames += n_frames
+
+            if cursor_frames < total_frames:
+                wf.writeframes(b"\x00" * ((total_frames - cursor_frames) * bytes_per_frame))
 
         final_audio = work_dir / "final_audio.wav"
         if req.bg_mode == "keep":
@@ -433,6 +458,48 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
         )
 
         size_mb = round(out_path.stat().st_size / (1024 * 1024), 2)
+
+        # Generate YouTube packaging (yt-package, yt-seo, yt-chapters) + 1280x720 thumbnail
+        job.update({"progress": 96, "message": "Generating YouTube title, thumbnail, SEO & chapters..."})
+        lang_name = LANG_CONFIG.get(req.target_lang, {}).get("name", "Hindi")
+        orig_name = UPLOADS_META.get(req.upload_id, src_path.name)
+        pkg = youtube_uploader.generate_youtube_packaging(
+            segments=segments,
+            duration=duration,
+            target_lang_name=lang_name,
+            original_filename=orig_name,
+            gemini_keys=keys,
+        )
+        thumb_filename = f"thumb_{job_id}.jpg"
+        thumb_path = OUTPUTS_DIR / thumb_filename
+        try:
+            youtube_uploader.render_youtube_thumbnail(out_path, thumb_path, pkg["thumb_text"], duration)
+            pkg["thumbnail_url"] = f"/media/thumb/{thumb_filename}"
+            pkg["thumbnail_path"] = str(thumb_path)
+        except Exception:
+            pkg["thumbnail_url"] = ""
+            pkg["thumbnail_path"] = ""
+
+        job["packaging"] = pkg
+        job["output_path"] = str(out_path)
+        job["all_segments"] = segments
+
+        if req.auto_upload_youtube:
+            job.update({"progress": 98, "message": "Uploading dubbed video & thumbnail to YouTube..."})
+            try:
+                yt_res = youtube_uploader.upload_dubbed_to_youtube(
+                    video_path=out_path,
+                    title=pkg["title"],
+                    description=pkg["description"],
+                    tags=pkg["tags"],
+                    privacy_status=req.yt_privacy,
+                    publish_at_iso=req.publish_at.strip() or None,
+                    thumbnail_path=thumb_path if thumb_path.exists() else None,
+                )
+                job["youtube_upload"] = {"status": "done", **yt_res}
+            except Exception as yt_exc:
+                job["youtube_upload"] = {"status": "error", "message": str(yt_exc)}
+
         job.update({
             "stage": 4,
             "status": "done",
@@ -505,6 +572,7 @@ async def upload_video(request: Request):
         raise HTTPException(status_code=400, detail="Uploaded file was empty.")
 
     meta = probe_media(dest)
+    UPLOADS_META[upload_id] = safe_name
     return {
         "upload_id": upload_id,
         "filename": safe_name,
@@ -555,6 +623,101 @@ async def media_dub(filename: str, request: Request, download: int = 0):
     if download:
         headers["Content-Disposition"] = f'attachment; filename="{safe_name}"'
     return FileResponse(path=str(path), media_type="video/mp4", headers=headers)
+
+
+@app.get("/media/thumb/{filename}")
+async def media_thumb(filename: str):
+    safe_name = Path(filename).name
+    path = OUTPUTS_DIR / safe_name
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Thumbnail not found")
+    return FileResponse(path=str(path), media_type="image/jpeg")
+
+
+@app.get("/api/youtube/status")
+async def youtube_status():
+    return youtube_uploader.get_yt_status()
+
+
+@app.post("/api/youtube/config")
+async def youtube_config(req: YouTubeConfigRequest):
+    youtube_uploader.save_yt_config(req.client_id, req.client_secret)
+    return {"ok": True}
+
+
+@app.get("/api/youtube/auth")
+async def youtube_auth(request: Request):
+    redirect_uri = str(request.base_url).rstrip("/") + "/api/youtube/callback"
+    try:
+        url = youtube_uploader.build_yt_auth_url(redirect_uri)
+        return RedirectResponse(url)
+    except Exception as exc:
+        return HTMLResponse(f"<h3>YouTube OAuth Error</h3><p>{exc}</p>", status_code=400)
+
+
+@app.get("/api/youtube/callback")
+async def youtube_callback(request: Request, code: str = ""):
+    if not code:
+        return HTMLResponse("<h3>Missing authorization code.</h3>", status_code=400)
+    redirect_uri = str(request.base_url).rstrip("/") + "/api/youtube/callback"
+    try:
+        info = youtube_uploader.finish_yt_oauth(code, redirect_uri)
+        return HTMLResponse(
+            f"<script>window.opener && window.opener.postMessage({{type:'yt_connected', channel:'{info['channel_title']}'}}, '*'); window.close();</script>"
+            f"<h3>Connected YouTube: {info['channel_title']}</h3><p>You can close this window.</p>"
+        )
+    except Exception as exc:
+        return HTMLResponse(f"<h3>YouTube OAuth Failed</h3><p>{exc}</p>", status_code=400)
+
+
+@app.post("/api/youtube/disconnect")
+async def youtube_disconnect():
+    youtube_uploader.disconnect_yt()
+    return {"ok": True}
+
+
+@app.post("/api/dub/jobs/{job_id}/upload-youtube")
+async def upload_job_to_youtube(job_id: str, req: UploadYouTubeRequest):
+    job = JOBS.get(job_id)
+    if not job or job.get("status") != "done":
+        raise HTTPException(status_code=400, detail="Dubbed video is not ready yet.")
+    out_path = Path(job.get("output_path") or "")
+    if not out_path.exists():
+        raise HTTPException(status_code=404, detail="Dubbed video file not found.")
+
+    pkg = job.get("packaging") or {}
+    title = (req.title or pkg.get("title") or "Dubbed Video").strip()
+    description = (req.description or pkg.get("description") or "").strip()
+    tags_raw = req.tags.strip()
+    tags = [t.strip().lstrip("#") for t in tags_raw.split(",") if t.strip()] if tags_raw else (pkg.get("tags") or [])
+
+    thumb_path = Path(pkg.get("thumbnail_path") or "")
+    if req.thumb_text.strip() and req.thumb_text.strip().upper() != (pkg.get("thumb_text") or "").upper():
+        thumb_path = OUTPUTS_DIR / f"thumb_{job_id}.jpg"
+        youtube_uploader.render_youtube_thumbnail(out_path, thumb_path, req.thumb_text.strip(), float(job.get("duration") or 30))
+        pkg["thumb_text"] = req.thumb_text.strip().upper()
+        pkg["thumbnail_path"] = str(thumb_path)
+
+    job["youtube_upload"] = {"status": "uploading", "message": "Uploading to YouTube..."}
+
+    def _run():
+        try:
+            res = youtube_uploader.upload_dubbed_to_youtube(
+                video_path=out_path,
+                title=title,
+                description=description,
+                tags=tags,
+                privacy_status=req.privacy_status,
+                publish_at_iso=req.publish_at.strip() or None,
+                thumbnail_path=thumb_path if thumb_path.exists() else None,
+            )
+            job["youtube_upload"] = {"status": "done", **res}
+        except Exception as exc:
+            job["youtube_upload"] = {"status": "error", "message": str(exc)}
+
+    loop = asyncio.get_running_loop()
+    loop.run_in_executor(None, _run)
+    return {"status": "uploading"}
 
 
 if __name__ == "__main__":

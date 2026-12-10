@@ -5,4 +5,6 @@ outputs/
 cache/
 temp/
 gemini_keys.txt
+youtube_creds.json
+youtube_token.json
 .env

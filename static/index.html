@@ -27,9 +27,14 @@
         <h1 class="text-2xl font-extrabold text-gray-900">Video Language Dubbing Studio</h1>
         <p class="text-sm text-gray-600">Upload any video and convert its speech into your preferred language</p>
       </div>
-      <button onclick="toggleKeysDrawer()" class="text-xs font-bold px-3 py-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 border border-amber-300 text-amber-900 transition">
-        <i class="fas fa-key mr-1"></i> Manage Gemini Keys
-      </button>
+      <div class="flex items-center gap-2">
+        <button onclick="openYtModal()" id="ytNavBtn" class="text-xs font-bold px-3 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 transition">
+          <i class="fab fa-youtube mr-1"></i> <span id="ytNavLabel">Connect YouTube</span>
+        </button>
+        <button onclick="toggleKeysDrawer()" class="text-xs font-bold px-3 py-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 border border-amber-300 text-amber-900 transition">
+          <i class="fas fa-key mr-1"></i> Gemini Keys
+        </button>
+      </div>
     </div>
 
     <!-- Step 1: Upload Video -->
@@ -124,6 +129,31 @@
       </div>
     </section>
 
+    <!-- Step 5: YouTube Automation & Schedule -->
+    <section class="card rounded-2xl p-4 space-y-2.5">
+      <div class="flex items-center justify-between">
+        <div class="flex items-center gap-2.5">
+          <span class="num-badge w-6 h-6 rounded-md text-xs flex items-center justify-center">5</span>
+          <span class="font-bold text-gray-900">YouTube Auto-Upload &amp; Schedule (Optional)</span>
+        </div>
+        <button type="button" onclick="openYtModal()" class="text-xs text-red-600 font-bold hover:underline">Channel Settings</button>
+      </div>
+      <div class="grid sm:grid-cols-3 gap-2.5 items-center text-xs">
+        <label class="flex items-center gap-2 bg-amber-50/60 border border-amber-200 rounded-xl px-3 py-2 cursor-pointer font-semibold text-gray-800">
+          <input id="autoUploadYt" type="checkbox" class="accent-red-600 w-4 h-4" />
+          <span>Auto-upload when ready</span>
+        </label>
+        <select id="autoYtPrivacy" class="rounded-xl border border-gray-300 px-3 py-2 bg-white font-medium">
+          <option value="private">Private</option>
+          <option value="unlisted">Unlisted</option>
+          <option value="public">Public (Immediate)</option>
+        </select>
+        <input id="autoPublishAt" type="datetime-local" title="Optional: schedule publish time on YouTube"
+          class="rounded-xl border border-gray-300 px-3 py-2 bg-white font-medium" />
+      </div>
+      <p class="text-[11px] text-gray-500">Leave date/time blank to upload immediately, or pick your preferred publish time to auto-schedule on YouTube.</p>
+    </section>
+
     <!-- Convert Button -->
     <button type="button" id="startDubBtn" onclick="startDubbing()"
       class="w-full bg-gradient-to-b from-sky-600 to-sky-700 hover:from-sky-500 hover:to-sky-600 text-white font-bold py-3.5 rounded-xl text-base shadow transition flex items-center justify-center gap-2">
@@ -173,7 +203,67 @@
       <a id="downloadLink" href="#" class="block text-center bg-amber-400 hover:bg-amber-500 text-gray-900 font-bold py-3 rounded-xl text-sm transition">
         <i class="fas fa-download mr-1.5"></i> Download Dubbed MP4
       </a>
+
+      <!-- YouTube Agent Packaging + Direct Upload -->
+      <div id="ytPackageBox" class="pt-4 mt-2 border-t border-amber-200 space-y-3">
+        <div class="flex items-center justify-between">
+          <h4 class="font-bold text-gray-900 text-sm flex items-center gap-2">
+            <i class="fab fa-youtube text-red-600"></i> YouTube Agent Packaging (Title, Thumbnail, SEO &amp; Chapters)
+          </h4>
+          <span id="ytTitleLen" class="text-[11px] font-mono text-gray-500">0/60 chars</span>
+        </div>
+
+        <div class="grid sm:grid-cols-12 gap-3 items-start">
+          <div class="sm:col-span-5 space-y-2">
+            <img id="thumbPreviewImg" src="" alt="Thumbnail preview" class="w-full aspect-video object-cover rounded-xl border border-gray-200 bg-black" />
+            <input id="ytThumbText" type="text" placeholder="3-word thumbnail text"
+              class="w-full rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs font-bold uppercase" />
+          </div>
+          <div class="sm:col-span-7 space-y-2">
+            <div id="ytTitleChoices" class="flex flex-wrap gap-1.5"></div>
+            <input id="ytTitleInput" type="text" oninput="updateTitleCounter()" placeholder="Video Title (<= 60 chars)"
+              class="w-full rounded-lg border border-gray-300 px-3 py-2 text-xs font-bold" />
+            <textarea id="ytDescInput" rows="4" placeholder="SEO Description + Chapters"
+              class="w-full rounded-lg border border-gray-300 px-3 py-2 text-xs font-mono"></textarea>
+            <input id="ytTagsInput" type="text" placeholder="Comma-separated tags (max 15)"
+              class="w-full rounded-lg border border-gray-300 px-3 py-1.5 text-xs" />
+          </div>
+        </div>
+
+        <div class="grid sm:grid-cols-3 gap-2 text-xs">
+          <select id="ytUploadPrivacy" class="rounded-xl border border-gray-300 px-3 py-2 bg-white font-semibold">
+            <option value="private">Private</option>
+            <option value="unlisted">Unlisted</option>
+            <option value="public">Public</option>
+          </select>
+          <input id="ytUploadSchedule" type="datetime-local" title="Preferred YouTube publish time"
+            class="rounded-xl border border-gray-300 px-3 py-2 bg-white font-medium" />
+          <button type="button" onclick="uploadToYouTubeNow()" id="ytUploadBtn"
+            class="bg-red-600 hover:bg-red-700 text-white font-bold py-2 px-4 rounded-xl transition flex items-center justify-center gap-1.5">
+            <i class="fab fa-youtube"></i> Upload / Schedule
+          </button>
+        </div>
+        <div id="ytUploadStatus" class="text-xs font-semibold"></div>
+      </div>
     </section>
+
+    <!-- YouTube OAuth Modal -->
+    <div id="ytModal" class="hidden fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+      <div class="card rounded-2xl max-w-md w-full p-5 space-y-3">
+        <div class="flex items-center justify-between">
+          <h3 class="font-bold text-gray-900 text-base"><i class="fab fa-youtube text-red-600 mr-1.5"></i>Connect YouTube Channel</h3>
+          <button onclick="closeYtModal()" class="text-gray-500 hover:text-gray-900">✕</button>
+        </div>
+        <p class="text-xs text-gray-600">Add OAuth Redirect URI in Google Cloud Console: <code id="ytRedirectUri" class="bg-gray-100 px-1.5 py-0.5 rounded select-all"></code></p>
+        <input id="ytClientId" type="text" placeholder="Google Client ID" class="w-full rounded-lg border border-gray-300 px-3 py-2 text-xs" />
+        <input id="ytClientSecret" type="password" placeholder="Google Client Secret" class="w-full rounded-lg border border-gray-300 px-3 py-2 text-xs" />
+        <div id="ytModalStatus" class="text-xs font-semibold text-gray-700"></div>
+        <div class="flex gap-2">
+          <button type="button" onclick="connectYouTubeOAuth()" class="flex-1 bg-red-600 hover:bg-red-700 text-white font-bold py-2 rounded-xl text-xs">Save &amp; Connect</button>
+          <button type="button" onclick="disconnectYouTube()" class="px-3 bg-gray-100 hover:bg-gray-200 text-gray-700 font-semibold py-2 rounded-xl text-xs">Disconnect</button>
+        </div>
+      </div>
+    </div>
   </main>
 
   <script>
@@ -252,6 +342,105 @@
       }
     }
 
+    let activeJobId = '';
+
+    function toIsoUtc(localVal) {
+      if (!localVal) return '';
+      const d = new Date(localVal);
+      return isNaN(d.getTime()) ? '' : d.toISOString().replace(/\.\d{3}Z$/, 'Z');
+    }
+
+    function updateTitleCounter() {
+      const len = (document.getElementById('ytTitleInput').value || '').length;
+      const el = document.getElementById('ytTitleLen');
+      el.innerText = `${len}/60 chars${len > 40 ? ' (mobile truncates >40)' : ''}`;
+      el.className = len > 60 ? 'text-[11px] font-mono text-red-600 font-bold' : 'text-[11px] font-mono text-gray-500';
+    }
+
+    async function refreshYtStatus() {
+      try {
+        const res = await fetch('/api/youtube/status');
+        const st = await res.json();
+        document.getElementById('ytNavLabel').innerText = st.connected ? `YT: ${st.channel_title}` : 'Connect YouTube';
+        document.getElementById('ytModalStatus').innerText = st.connected
+          ? `Connected: ${st.channel_title}`
+          : (st.configured ? 'Keys saved (click Save & Connect)' : 'Not configured');
+      } catch (e) {}
+    }
+
+    function openYtModal() {
+      document.getElementById('ytRedirectUri').innerText = `${window.location.origin}/api/youtube/callback`;
+      refreshYtStatus();
+      document.getElementById('ytModal').classList.remove('hidden');
+    }
+
+    function closeYtModal() {
+      document.getElementById('ytModal').classList.add('hidden');
+    }
+
+    async function connectYouTubeOAuth() {
+      const cid = document.getElementById('ytClientId').value.trim();
+      const csec = document.getElementById('ytClientSecret').value.trim();
+      if (cid && csec) {
+        await fetch('/api/youtube/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ client_id: cid, client_secret: csec })
+        });
+      }
+      window.open('/api/youtube/auth', 'ytOAuth', 'width=540,height=680');
+    }
+
+    async function disconnectYouTube() {
+      await fetch('/api/youtube/disconnect', { method: 'POST' });
+      await refreshYtStatus();
+    }
+
+    window.addEventListener('message', (e) => {
+      if (e.data && e.data.type === 'yt_connected') refreshYtStatus();
+    });
+
+    function renderYtUploadBadge(up) {
+      const box = document.getElementById('ytUploadStatus');
+      if (!up) { box.innerText = ''; return; }
+      if (up.status === 'done') {
+        const sched = up.scheduled_for ? ` (Scheduled: ${up.scheduled_for})` : ` (${up.privacy_status})`;
+        box.innerHTML = `<span class="text-green-700">Uploaded to YouTube${sched} — <a href="${up.url}" target="_blank" class="underline text-sky-700">Watch Video</a></span>`;
+      } else if (up.status === 'error') {
+        box.innerHTML = `<span class="text-red-600">YouTube Upload Error: ${up.message}</span>`;
+      } else {
+        box.innerHTML = `<span class="text-amber-700">${up.message || 'Uploading to YouTube...'}</span>`;
+      }
+    }
+
+    async function uploadToYouTubeNow() {
+      if (!activeJobId) return;
+      const btn = document.getElementById('ytUploadBtn');
+      btn.disabled = true;
+      const sched = toIsoUtc(document.getElementById('ytUploadSchedule').value);
+      await fetch(`/api/dub/jobs/${activeJobId}/upload-youtube`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: document.getElementById('ytTitleInput').value,
+          description: document.getElementById('ytDescInput').value,
+          tags: document.getElementById('ytTagsInput').value,
+          thumb_text: document.getElementById('ytThumbText').value,
+          privacy_status: document.getElementById('ytUploadPrivacy').value,
+          publish_at: sched
+        })
+      });
+      const t = setInterval(async () => {
+        const jr = await fetch(`/api/dub/jobs/${activeJobId}`);
+        const job = await jr.json();
+        renderYtUploadBadge(job.youtube_upload);
+        if (!job.youtube_upload || job.youtube_upload.status !== 'uploading') {
+          clearInterval(t);
+          btn.disabled = false;
+        }
+      }, 1500);
+    }
+
     async function startDubbing() {
       if (!uploadedId) return alert('Upload a video first.');
       const btn = document.getElementById('startDubBtn');
@@ -268,7 +457,10 @@
           target_lang: document.getElementById('targetLang').value,
           voice_gender: voiceGender,
           voice_engine: document.getElementById('voiceEngine').value,
-          bg_mode: bgMode
+          bg_mode: bgMode,
+          auto_upload_youtube: document.getElementById('autoUploadYt').checked,
+          yt_privacy: document.getElementById('autoYtPrivacy').value,
+          publish_at: toIsoUtc(document.getElementById('autoPublishAt').value)
         })
       });
       const data = await res.json();
@@ -277,6 +469,7 @@
         document.getElementById('startDubLabel').innerText = 'Convert Video Language';
         return alert(data.detail || 'Failed to start dubbing');
       }
+      activeJobId = data.job_id;
 
       if (pollTimer) clearInterval(pollTimer);
       pollTimer = setInterval(async () => {
@@ -296,6 +489,25 @@
           document.getElementById('resultVideo').src = job.download_url;
           document.getElementById('downloadLink').href = `${job.download_url}?download=1`;
           document.getElementById('resultSize').innerText = `${job.size_mb || ''} MB`;
+
+          const pkg = job.packaging || {};
+          document.getElementById('ytTitleInput').value = pkg.title || '';
+          document.getElementById('ytThumbText').value = pkg.thumb_text || '';
+          document.getElementById('ytDescInput').value = pkg.description || '';
+          document.getElementById('ytTagsInput').value = (pkg.tags || []).join(', ');
+          if (pkg.thumbnail_url) document.getElementById('thumbPreviewImg').src = pkg.thumbnail_url;
+          const choices = document.getElementById('ytTitleChoices');
+          choices.innerHTML = '';
+          (pkg.title_options || []).forEach((tOpt, idx) => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'text-[10px] bg-amber-100 hover:bg-amber-200 border border-amber-300 text-amber-900 px-2 py-0.5 rounded font-semibold';
+            b.innerText = `Option ${idx + 1}`;
+            b.onclick = () => { document.getElementById('ytTitleInput').value = tOpt; updateTitleCounter(); };
+            choices.appendChild(b);
+          });
+          updateTitleCounter();
+          renderYtUploadBadge(job.youtube_upload);
         } else if (job.status === 'error') {
           clearInterval(pollTimer);
           btn.disabled = false;
@@ -305,7 +517,7 @@
       }, 1200);
     }
 
-    document.addEventListener('DOMContentLoaded', refreshKeys);
+    document.addEventListener('DOMContentLoaded', () => { refreshKeys(); refreshYtStatus(); });
   </script>
 </body>
 </html>
