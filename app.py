@@ -415,11 +415,13 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
 
         final_audio = work_dir / "final_audio.wav"
         if req.bg_mode == "keep":
-            # Keep soft background sound ducked cleanly under the new dubbed voice
+            # Strip center-channel original vocals (stereotools=mlev=0.05) while keeping stereo music/ambience softly ducked
             bg_filter = (
-                f"[0:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=0.22,apad=whole_dur={duration:.3f},atrim=0:{duration:.3f}[bg];"
+                f"[0:a]aformat=sample_rates=48000:channel_layouts=stereo,"
+                f"stereotools=mlev=0.05,lowpass=f=4500,highpass=f=120,volume=0.18,"
+                f"apad=whole_dur={duration:.3f},atrim=0:{duration:.3f}[bg];"
                 f"[1:a]aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[vo_sc][vo_mix];"
-                "[bg][vo_sc]sidechaincompress=threshold=0.015:ratio=6:attack=60:release=400[bg_d];"
+                "[bg][vo_sc]sidechaincompress=threshold=0.015:ratio=8:attack=50:release=400[bg_d];"
                 "[bg_d][vo_mix]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11[aout]"
             )
             subprocess.run(
