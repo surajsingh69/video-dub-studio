@@ -84,8 +84,11 @@ def get_whisper_model():
 
         model_dir = CACHE_DIR / "whisper"
         model_dir.mkdir(parents=True, exist_ok=True)
+        # Default to 'tiny' on low-RAM cloud hosts (when PORT env is set), 'base' locally
+        default_size = "tiny" if os.environ.get("PORT") else "base"
+        size = os.environ.get("WHISPER_MODEL", default_size)
         try:
-            _WHISPER_MODEL = WhisperModel("base", device="cpu", compute_type="int8", download_root=str(model_dir))
+            _WHISPER_MODEL = WhisperModel(size, device="cpu", compute_type="int8", download_root=str(model_dir))
         except Exception:
             _WHISPER_MODEL = WhisperModel("tiny", device="cpu", compute_type="int8", download_root=str(model_dir))
     return _WHISPER_MODEL
