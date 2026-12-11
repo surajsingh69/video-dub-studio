@@ -333,10 +333,11 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
             raise RuntimeError("Uploaded video has no audio track to translate.")
 
         src_wav_16k = work_dir / "src_16k.wav"
+        ff_timeout = max(1800, int(duration * 2))
         subprocess.run(
             ["ffmpeg", "-y", "-v", "error", "-i", str(src_path), "-vn", "-ac", "1", "-ar", "16000", str(src_wav_16k)],
             check=True,
-            timeout=120,
+            timeout=ff_timeout,
         )
         job.update({"progress": 25, "duration": round(duration, 2)})
 
@@ -453,7 +454,7 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
                     "-ar", "48000", "-ac", "2", str(final_audio),
                 ],
                 check=True,
-                timeout=180,
+                timeout=ff_timeout,
             )
         else:
             subprocess.run(
@@ -463,21 +464,24 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
                     "-ar", "48000", "-ac", "2", str(final_audio),
                 ],
                 check=True,
-                timeout=120,
+                timeout=ff_timeout,
             )
 
         job.update({"progress": 94, "message": "Rendering final MP4..."})
+        mux_cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-i", str(src_path), "-i", str(final_audio),
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            "-shortest",
+        ]
+        if src_path.stat().st_size < 200 * 1024 * 1024:
+            mux_cmd.extend(["-movflags", "+faststart"])
+        mux_cmd.append(str(out_path))
         subprocess.run(
-            [
-                "ffmpeg", "-y", "-v", "error",
-                "-i", str(src_path), "-i", str(final_audio),
-                "-map", "0:v:0", "-map", "1:a:0",
-                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-                "-shortest", "-movflags", "+faststart",
-                str(out_path),
-            ],
+            mux_cmd,
             check=True,
-            timeout=180,
+            timeout=ff_timeout,
         )
 
         size_mb = round(out_path.stat().st_size / (1024 * 1024), 2)
