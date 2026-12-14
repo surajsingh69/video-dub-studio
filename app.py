@@ -14,11 +14,9 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-
-import youtube_uploader
 
 BASE_DIR = Path(__file__).resolve().parent
 UPLOADS_DIR = BASE_DIR / "uploads"
@@ -103,23 +101,6 @@ class StartDubRequest(BaseModel):
     voice_engine: str = "edge"  # edge | gemini
     bg_mode: str = "keep"  # keep | remove
     burn_subtitles: bool = False
-    auto_upload_youtube: bool = False
-    yt_privacy: str = "private"
-    publish_at: str = ""  # Optional ISO UTC timestamp for scheduled publishing
-
-
-class YouTubeConfigRequest(BaseModel):
-    client_id: str = ""
-    client_secret: str = ""
-
-
-class UploadYouTubeRequest(BaseModel):
-    title: str = ""
-    description: str = ""
-    tags: str = ""
-    thumb_text: str = ""
-    privacy_status: str = "private"
-    publish_at: str = ""
 
 
 def probe_media(path: Path) -> dict:
@@ -485,47 +466,8 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
         )
 
         size_mb = round(out_path.stat().st_size / (1024 * 1024), 2)
-
-        # Generate YouTube packaging (yt-package, yt-seo, yt-chapters) + 1280x720 thumbnail
-        job.update({"progress": 96, "message": "Generating YouTube title, thumbnail, SEO & chapters..."})
-        lang_name = LANG_CONFIG.get(req.target_lang, {}).get("name", "Hindi")
-        orig_name = UPLOADS_META.get(req.upload_id, src_path.name)
-        pkg = youtube_uploader.generate_youtube_packaging(
-            segments=segments,
-            duration=duration,
-            target_lang_name=lang_name,
-            original_filename=orig_name,
-            gemini_keys=keys,
-        )
-        thumb_filename = f"thumb_{job_id}.jpg"
-        thumb_path = OUTPUTS_DIR / thumb_filename
-        try:
-            youtube_uploader.render_youtube_thumbnail(out_path, thumb_path, pkg["thumb_text"], duration)
-            pkg["thumbnail_url"] = f"/media/thumb/{thumb_filename}"
-            pkg["thumbnail_path"] = str(thumb_path)
-        except Exception:
-            pkg["thumbnail_url"] = ""
-            pkg["thumbnail_path"] = ""
-
-        job["packaging"] = pkg
         job["output_path"] = str(out_path)
         job["all_segments"] = segments
-
-        if req.auto_upload_youtube:
-            job.update({"progress": 98, "message": "Uploading dubbed video & thumbnail to YouTube..."})
-            try:
-                yt_res = youtube_uploader.upload_dubbed_to_youtube(
-                    video_path=out_path,
-                    title=pkg["title"],
-                    description=pkg["description"],
-                    tags=pkg["tags"],
-                    privacy_status=req.yt_privacy,
-                    publish_at_iso=req.publish_at.strip() or None,
-                    thumbnail_path=thumb_path if thumb_path.exists() else None,
-                )
-                job["youtube_upload"] = {"status": "done", **yt_res}
-            except Exception as yt_exc:
-                job["youtube_upload"] = {"status": "error", "message": str(yt_exc)}
 
         job.update({
             "stage": 4,
@@ -673,101 +615,6 @@ async def media_dub(filename: str, request: Request, download: int = 0):
     if download:
         headers["Content-Disposition"] = f'attachment; filename="{safe_name}"'
     return FileResponse(path=str(path), media_type="video/mp4", headers=headers)
-
-
-@app.get("/media/thumb/{filename}")
-async def media_thumb(filename: str):
-    safe_name = Path(filename).name
-    path = OUTPUTS_DIR / safe_name
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="Thumbnail not found")
-    return FileResponse(path=str(path), media_type="image/jpeg")
-
-
-@app.get("/api/youtube/status")
-async def youtube_status():
-    return youtube_uploader.get_yt_status()
-
-
-@app.post("/api/youtube/config")
-async def youtube_config(req: YouTubeConfigRequest):
-    youtube_uploader.save_yt_config(req.client_id, req.client_secret)
-    return {"ok": True}
-
-
-@app.get("/api/youtube/auth")
-async def youtube_auth(request: Request):
-    redirect_uri = str(request.base_url).rstrip("/") + "/api/youtube/callback"
-    try:
-        url = youtube_uploader.build_yt_auth_url(redirect_uri)
-        return RedirectResponse(url)
-    except Exception as exc:
-        return HTMLResponse(f"<h3>YouTube OAuth Error</h3><p>{exc}</p>", status_code=400)
-
-
-@app.get("/api/youtube/callback")
-async def youtube_callback(request: Request, code: str = ""):
-    if not code:
-        return HTMLResponse("<h3>Missing authorization code.</h3>", status_code=400)
-    redirect_uri = str(request.base_url).rstrip("/") + "/api/youtube/callback"
-    try:
-        info = youtube_uploader.finish_yt_oauth(code, redirect_uri)
-        return HTMLResponse(
-            f"<script>window.opener && window.opener.postMessage({{type:'yt_connected', channel:'{info['channel_title']}'}}, '*'); window.close();</script>"
-            f"<h3>Connected YouTube: {info['channel_title']}</h3><p>You can close this window.</p>"
-        )
-    except Exception as exc:
-        return HTMLResponse(f"<h3>YouTube OAuth Failed</h3><p>{exc}</p>", status_code=400)
-
-
-@app.post("/api/youtube/disconnect")
-async def youtube_disconnect():
-    youtube_uploader.disconnect_yt()
-    return {"ok": True}
-
-
-@app.post("/api/dub/jobs/{job_id}/upload-youtube")
-async def upload_job_to_youtube(job_id: str, req: UploadYouTubeRequest):
-    job = JOBS.get(job_id)
-    if not job or job.get("status") != "done":
-        raise HTTPException(status_code=400, detail="Dubbed video is not ready yet.")
-    out_path = Path(job.get("output_path") or "")
-    if not out_path.exists():
-        raise HTTPException(status_code=404, detail="Dubbed video file not found.")
-
-    pkg = job.get("packaging") or {}
-    title = (req.title or pkg.get("title") or "Dubbed Video").strip()
-    description = (req.description or pkg.get("description") or "").strip()
-    tags_raw = req.tags.strip()
-    tags = [t.strip().lstrip("#") for t in tags_raw.split(",") if t.strip()] if tags_raw else (pkg.get("tags") or [])
-
-    thumb_path = Path(pkg.get("thumbnail_path") or "")
-    if req.thumb_text.strip() and req.thumb_text.strip().upper() != (pkg.get("thumb_text") or "").upper():
-        thumb_path = OUTPUTS_DIR / f"thumb_{job_id}.jpg"
-        youtube_uploader.render_youtube_thumbnail(out_path, thumb_path, req.thumb_text.strip(), float(job.get("duration") or 30))
-        pkg["thumb_text"] = req.thumb_text.strip().upper()
-        pkg["thumbnail_path"] = str(thumb_path)
-
-    job["youtube_upload"] = {"status": "uploading", "message": "Uploading to YouTube..."}
-
-    def _run():
-        try:
-            res = youtube_uploader.upload_dubbed_to_youtube(
-                video_path=out_path,
-                title=title,
-                description=description,
-                tags=tags,
-                privacy_status=req.privacy_status,
-                publish_at_iso=req.publish_at.strip() or None,
-                thumbnail_path=thumb_path if thumb_path.exists() else None,
-            )
-            job["youtube_upload"] = {"status": "done", **res}
-        except Exception as exc:
-            job["youtube_upload"] = {"status": "error", "message": str(exc)}
-
-    loop = asyncio.get_running_loop()
-    loop.run_in_executor(None, _run)
-    return {"status": "uploading"}
 
 
 if __name__ == "__main__":
