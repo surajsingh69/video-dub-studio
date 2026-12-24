@@ -18,6 +18,8 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+import yt_packaging
+
 BASE_DIR = Path(__file__).resolve().parent
 UPLOADS_DIR = BASE_DIR / "uploads"
 OUTPUTS_DIR = BASE_DIR / "outputs"
@@ -77,9 +79,12 @@ def get_gemini_keys() -> List[str]:
     return keys
 
 
-def get_whisper_model():
+def get_whisper_model(force_cpu: bool = False):
     global _WHISPER_MODEL
+    if force_cpu:
+        _WHISPER_MODEL = None
     if _WHISPER_MODEL is None:
+        import ctranslate2
         from faster_whisper import WhisperModel
 
         model_dir = CACHE_DIR / "whisper"
@@ -87,101 +92,184 @@ def get_whisper_model():
         # Default to 'tiny' on low-RAM cloud hosts (when PORT env is set), 'base' locally
         default_size = "tiny" if os.environ.get("PORT") else "base"
         size = os.environ.get("WHISPER_MODEL", default_size)
+        has_cuda = False
+        if not force_cpu:
+            try:
+                has_cuda = ctranslate2.get_cuda_device_count() > 0
+            except Exception:
+                has_cuda = False
+
+        if has_cuda and os.name == "nt":
+            import ctypes
+            try:
+                ctypes.CDLL("cublas64_12.dll")
+            except OSError:
+                has_cuda = False
+
+        device = "cuda" if has_cuda else "cpu"
+        compute_type = "float16" if has_cuda else "int8"
+        cpu_threads = max(4, os.cpu_count() or 4)
         try:
-            _WHISPER_MODEL = WhisperModel(size, device="cpu", compute_type="int8", download_root=str(model_dir))
+            _WHISPER_MODEL = WhisperModel(
+                size,
+                device=device,
+                compute_type=compute_type,
+                cpu_threads=cpu_threads,
+                download_root=str(model_dir),
+            )
         except Exception:
-            _WHISPER_MODEL = WhisperModel("tiny", device="cpu", compute_type="int8", download_root=str(model_dir))
+            _WHISPER_MODEL = WhisperModel(
+                "tiny",
+                device="cpu",
+                compute_type="int8",
+                cpu_threads=cpu_threads,
+                download_root=str(model_dir),
+            )
     return _WHISPER_MODEL
 
 
 class StartDubRequest(BaseModel):
     upload_id: str
     target_lang: str = "hi"
-    voice_gender: str = "male"  # male | female
+    voice_gender: str = "auto"  # auto | male | female
     voice_engine: str = "edge"  # edge | gemini
     bg_mode: str = "keep"  # keep | remove
     burn_subtitles: bool = False
+    audio_only: bool = False
+    caption_blur: bool = False
+    caption_blur_band: str = "bottom"  # bottom | wide | top
+
+
+def _caption_blur_filter(band: str) -> str:
+    bands = {
+        "bottom": (0.78, 0.20),
+        "wide": (0.70, 0.28),
+        "top": (0.02, 0.18),
+    }
+    y, h = bands.get(band, (0.78, 0.20))
+    return (
+        f"[0:v]split[m][c];"
+        f"[c]crop=iw:trunc(ih*{h}/2)*2:0:trunc(ih*{y}/2)*2,boxblur=16:2[b];"
+        f"[m][b]overlay=0:trunc(H*{y}/2)*2[vout]"
+    )
 
 
 def probe_media(path: Path) -> dict:
     cmd = [
         "ffprobe", "-v", "error",
-        "-show_entries", "format=duration:stream=codec_type,width,height",
+        "-show_entries", "format=duration:stream=codec_type,width,height,channels",
         "-of", "json",
         str(path),
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, check=True)
     data = json.loads(res.stdout or "{}")
     duration = float(data.get("format", {}).get("duration") or 0)
-    width, height, has_audio = 1280, 720, False
+    width, height, has_audio, has_video, audio_channels = 1280, 720, False, False, 1
     for s in data.get("streams", []):
         if s.get("codec_type") == "video":
+            has_video = True
             width = int(s.get("width") or 1280)
             height = int(s.get("height") or 720)
         elif s.get("codec_type") == "audio":
             has_audio = True
-    return {"duration": duration, "width": width, "height": height, "has_audio": has_audio}
+            audio_channels = max(audio_channels, int(s.get("channels") or 1))
+    return {
+        "duration": duration,
+        "width": width,
+        "height": height,
+        "has_audio": has_audio,
+        "has_video": has_video,
+        "channels": audio_channels,
+    }
 
 
 def translate_segments_batch(segments: List[dict], target_lang: str, keys: List[str]) -> List[str]:
-    """Translate timed speech segments in chunks of 25 using Gemini or Google Translate fallback."""
+    """Translate timed speech segments in parallel batches using Gemini or Google Translate fallback."""
     lang_name = LANG_CONFIG.get(target_lang, {}).get("name", "Hindi")
     texts = [s["text"].strip() for s in segments]
     if not texts:
         return []
 
-    def _google_translate_chunk(chunk: List[str]) -> List[str]:
-        out: List[str] = []
-        for t in chunk:
+    def _google_translate_one(t: str) -> str:
+        for attempt in range(2):
             try:
                 qs = urllib.parse.urlencode({"client": "gtx", "sl": "auto", "tl": target_lang, "dt": "t", "q": t})
                 req = urllib.request.Request(
                     f"https://translate.googleapis.com/translate_a/single?{qs}",
                     headers={"User-Agent": "Mozilla/5.0"},
                 )
-                with urllib.request.urlopen(req, timeout=10) as resp:
+                with urllib.request.urlopen(req, timeout=12) as resp:
                     arr = json.loads(resp.read().decode("utf-8"))
-                translated = "".join(c[0] for c in arr[0] if c and c[0])
-                out.append(translated.strip() or t)
+                translated = "".join(c[0] for c in arr[0] if c and c[0]).strip()
+                if translated:
+                    return translated
             except Exception:
-                out.append(t)
-        return out
+                if attempt == 0:
+                    time.sleep(0.3)
+        return t
 
-    results: List[str] = []
-    batch_size = 25
-    for start_idx in range(0, len(texts), batch_size):
-        chunk = texts[start_idx : start_idx + batch_size]
-        translated_chunk = None
+    def _google_translate_chunk(chunk: List[str]) -> List[str]:
+        with ThreadPoolExecutor(max_workers=10) as gpool:
+            return list(gpool.map(_google_translate_one, chunk))
+
+    batch_size = 50
+    chunks = [texts[i : i + batch_size] for i in range(0, len(texts), batch_size)]
+
+    def _translate_one_batch(batch_idx: int, chunk: List[str]) -> List[str]:
         if keys:
             prompt = (
-                f"Translate each line naturally into spoken {lang_name} suitable for video dubbing "
-                f"(keep roughly similar speaking length, preserve emotion, return ONLY a JSON array of {len(chunk)} strings in exact order):\n"
+                f"Translate EVERY line completely and naturally into spoken {lang_name} suitable for video dubbing. "
+                f"Never leave any line untranslated in the source language unless it is strictly a person's name. "
+                f"Keep roughly similar speaking length, preserve emotion, and return ONLY a JSON array of {len(chunk)} strings in exact order:\n"
                 + json.dumps(chunk, ensure_ascii=False)
             )
             body = {
                 "contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": {"responseMimeType": "application/json"},
             }
-            for key in keys:
-                try:
-                    req = urllib.request.Request(
-                        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
-                        data=json.dumps(body).encode("utf-8"),
-                        headers={"Content-Type": "application/json", "x-goog-api-key": key},
-                    )
-                    with urllib.request.urlopen(req, timeout=45) as resp:
-                        data = json.loads(resp.read().decode("utf-8"))
-                    raw_txt = data["candidates"][0]["content"]["parts"][0]["text"]
-                    parsed = json.loads(raw_txt)
-                    if isinstance(parsed, list) and len(parsed) == len(chunk):
-                        translated_chunk = [str(x).strip() or orig for x, orig in zip(parsed, chunk)]
-                        break
-                except Exception:
-                    continue
-        if translated_chunk is None:
-            translated_chunk = _google_translate_chunk(chunk)
-        results.extend(translated_chunk)
+            n_keys = len(keys)
+            for offset in range(min(n_keys, 5)):
+                key = keys[(batch_idx + offset) % n_keys]
+                for g_model in ("gemini-3-flash-preview", "gemini-2.5-flash"):
+                    try:
+                        req = urllib.request.Request(
+                            f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent",
+                            data=json.dumps(body).encode("utf-8"),
+                            headers={"Content-Type": "application/json", "x-goog-api-key": key},
+                        )
+                        with urllib.request.urlopen(req, timeout=30) as resp:
+                            data = json.loads(resp.read().decode("utf-8"))
+                        raw_txt = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                        if raw_txt.startswith("```"):
+                            raw_txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_txt, flags=re.DOTALL).strip()
+                        parsed = json.loads(raw_txt)
+                        if isinstance(parsed, list) and len(parsed) == len(chunk):
+                            return [str(x).strip() or orig for x, orig in zip(parsed, chunk)]
+                    except Exception:
+                        continue
+        return _google_translate_chunk(chunk)
+
+    if len(chunks) == 1:
+        return _translate_one_batch(0, chunks[0])
+
+    batch_results: Dict[int, List[str]] = {}
+    with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
+        futs = {pool.submit(_translate_one_batch, i, ch): i for i, ch in enumerate(chunks)}
+        for fut in as_completed(futs):
+            b_idx = futs[fut]
+            batch_results[b_idx] = fut.result()
+
+    results: List[str] = []
+    for i in range(len(chunks)):
+        results.extend(batch_results[i])
     return results
+
+
+def _trim_silence_af() -> str:
+    return (
+        "silenceremove=start_periods=1:start_threshold=-45dB,"
+        "areverse,silenceremove=start_periods=1:start_duration=0.02:start_threshold=-45dB,areverse"
+    )
 
 
 def tts_gemini_segment(text: str, target_lang: str, gender: str, keys: List[str], key_idx_ref: List[int], out_wav: Path) -> bool:
@@ -223,7 +311,7 @@ def tts_gemini_segment(text: str, target_lang: str, gender: str, keys: List[str]
                         [
                             "ffmpeg", "-y", "-v", "error",
                             "-f", "s16le", "-ar", "24000", "-ac", "1", "-i", "pipe:0",
-                            "-af", "silenceremove=start_periods=1:start_threshold=-45dB",
+                            "-af", _trim_silence_af(),
                             "-ar", "48000", "-ac", "2",
                             str(out_wav),
                         ],
@@ -287,7 +375,7 @@ def tts_edge_segment(text: str, target_lang: str, gender: str, out_wav: Path):
         [
             "ffmpeg", "-y", "-v", "error",
             "-i", str(tmp_mp3),
-            "-af", "silenceremove=start_periods=1:start_threshold=-45dB",
+            "-af", _trim_silence_af(),
             "-ar", "48000", "-ac", "2",
             str(out_wav),
         ],
@@ -298,11 +386,145 @@ def tts_edge_segment(text: str, target_lang: str, gender: str, out_wav: Path):
         tmp_mp3.unlink()
 
 
+def _estimate_segment_gender_yin(pcm_bytes: bytes, sr: int) -> Optional[str]:
+    """Estimate speaker gender ('male' | 'female') via YIN fundamental frequency."""
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+
+    pcm = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+    frame_len = int(0.032 * sr)
+    hop = int(0.016 * sr)
+    min_lag = max(1, int(sr / 320.0))
+    max_lag = int(sr / 75.0)
+    if len(pcm) < frame_len + max_lag + 1:
+        return None
+
+    rms_all = float(np.sqrt(np.mean(pcm * pcm))) + 1e-8
+    taus = np.arange(1, max_lag + 1, dtype=np.float32)
+    f0s: List[float] = []
+
+    for start in range(0, len(pcm) - frame_len - max_lag, hop):
+        x = pcm[start : start + frame_len]
+        rms = float(np.sqrt(np.mean(x * x)))
+        if rms < 0.25 * rms_all:
+            continue
+        win_block = np.lib.stride_tricks.sliding_window_view(
+            pcm[start + 1 : start + max_lag + frame_len], frame_len
+        )
+        diff = win_block - x
+        d = np.einsum("ij,ij->i", diff, diff)
+        cumsum = np.cumsum(d)
+        cmndf = d * taus / np.maximum(cumsum, 1e-8)
+
+        sub = cmndf[min_lag - 1 : max_lag]
+        hits = np.where(sub < 0.18)[0]
+        if len(hits) > 0:
+            idx = int(hits[0]) + (min_lag - 1)
+            while idx + 1 < max_lag and cmndf[idx + 1] < cmndf[idx]:
+                idx += 1
+        else:
+            idx = int(np.argmin(sub)) + (min_lag - 1)
+            if cmndf[idx] > 0.30:
+                continue
+        tau = idx + 1
+        f0s.append(sr / float(tau))
+
+    if len(f0s) < 3:
+        return None
+    median_f0 = float(np.median(f0s))
+    return "female" if median_f0 >= 162.0 else "male"
+
+
+def assign_segment_genders(wav_path: Path, segments: List[dict], voice_gender: str) -> None:
+    """Assign 'male' or 'female' voice per segment based on mode or pitch analysis."""
+    if voice_gender in ("male", "female"):
+        for seg in segments:
+            seg["gender"] = voice_gender
+        return
+
+    last_gender = "male"
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            sr = wf.getframerate() or 16000
+            total_frames = wf.getnframes()
+            sampwidth = wf.getsampwidth()
+            nch = wf.getnchannels()
+            bytes_per_frame = sampwidth * nch
+
+            for seg in segments:
+                s_frame = max(0, min(total_frames, int(seg["start"] * sr)))
+                e_frame = max(s_frame, min(total_frames, int(min(seg["end"], seg["start"] + 6.0) * sr)))
+                n_frames = e_frame - s_frame
+                detected = None
+                if n_frames > int(0.15 * sr) and nch == 1 and sampwidth == 2:
+                    wf.setpos(s_frame)
+                    raw = wf.readframes(n_frames)
+                    detected = _estimate_segment_gender_yin(raw, sr)
+                if detected:
+                    last_gender = detected
+                    seg["gender"] = detected
+                else:
+                    seg["gender"] = last_gender
+    except Exception:
+        for seg in segments:
+            seg["gender"] = seg.get("gender", "male")
+
+
+def write_duck_mask_wav(out_path: Path, total_frames: int, intervals_frames: List[tuple], sr: int = 48000) -> None:
+    """Write a streaming stereo 1kHz sidechain gate WAV active during all speech intervals."""
+    import math
+    import struct
+
+    if not intervals_frames:
+        merged: List[tuple] = []
+    else:
+        sorted_iv = sorted((max(0, s), min(total_frames, e)) for s, e in intervals_frames if e > s)
+        merged = []
+        for s, e in sorted_iv:
+            if merged and s <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+            else:
+                merged.append((s, e))
+
+    # Pre-build a 1-second stereo 1kHz tone chunk (48 samples/cycle -> exact periodic chunk)
+    tone_1s = bytearray()
+    for i in range(sr):
+        val = int(16000 * math.sin(2.0 * math.pi * 1000.0 * i / sr))
+        tone_1s.extend(struct.pack("<hh", val, val))
+    tone_bytes = bytes(tone_1s)
+    silence_1s = b"\x00" * (sr * 4)
+
+    def _write_span(wf, n_frames: int, active: bool):
+        src = tone_bytes if active else silence_1s
+        while n_frames > 0:
+            take = min(n_frames, sr)
+            wf.writeframes(src[: take * 4])
+            n_frames -= take
+
+    with wave.open(str(out_path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        cursor = 0
+        for s, e in merged:
+            if s > cursor:
+                _write_span(wf, s - cursor, False)
+                cursor = s
+            if e > cursor:
+                _write_span(wf, e - cursor, True)
+                cursor = e
+        if cursor < total_frames:
+            _write_span(wf, total_frames - cursor, False)
+
+
 def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
     job = JOBS[job_id]
     work_dir = TEMP_DIR / f"dub_{job_id}"
     work_dir.mkdir(parents=True, exist_ok=True)
-    out_filename = f"dubbed_{job_id}.mp4"
+    audio_only = bool(req.audio_only)
+    out_filename = f"dubbed_{job_id}.m4a" if audio_only else f"dubbed_{job_id}.mp4"
     out_path = OUTPUTS_DIR / out_filename
 
     try:
@@ -312,11 +534,19 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
         duration = max(1.0, meta["duration"])
         if not meta["has_audio"]:
             raise RuntimeError("Uploaded video has no audio track to translate.")
+        if not meta["has_video"]:
+            audio_only = True
+            out_filename = f"dubbed_{job_id}.m4a"
+            out_path = OUTPUTS_DIR / out_filename
 
         src_wav_16k = work_dir / "src_16k.wav"
         ff_timeout = max(1800, int(duration * 2))
+        stt_af = "highpass=f=70,lowpass=f=7600,dynaudnorm=f=150:g=15:p=0.9:m=12"
+        if meta.get("channels", 1) >= 2:
+            # Asymmetric stereo downmix prevents anti-phase cancellation on stereo/panned vocals
+            stt_af = f"pan=mono|c0=0.65*c0+0.35*c1,{stt_af}"
         subprocess.run(
-            ["ffmpeg", "-y", "-v", "error", "-i", str(src_path), "-vn", "-ac", "1", "-ar", "16000", str(src_wav_16k)],
+            ["ffmpeg", "-y", "-v", "error", "-i", str(src_path), "-vn", "-af", stt_af, "-ac", "1", "-ar", "16000", str(src_wav_16k)],
             check=True,
             timeout=ff_timeout,
         )
@@ -325,15 +555,51 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
         # Stage 2: Listening and translating
         job.update({"stage": 2, "progress": 32, "message": "Listening to speech & transcribing..."})
         model = get_whisper_model()
-        raw_segs, info = model.transcribe(str(src_wav_16k), vad_filter=True)
-        segments = []
-        for s in raw_segs:
-            txt = s.text.strip()
-            if txt:
-                segments.append({"start": float(s.start), "end": float(s.end), "text": txt})
+        try:
+            import numpy as np
+
+            with wave.open(str(src_wav_16k), "rb") as wf_in:
+                whisper_input = (
+                    np.frombuffer(wf_in.readframes(wf_in.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+                )
+        except Exception:
+            whisper_input = str(src_wav_16k)
+
+        def _run_transcribe(mdl, vad: bool):
+            raw_s, _ = mdl.transcribe(
+                whisper_input,
+                beam_size=1,
+                best_of=1,
+                vad_filter=vad,
+                vad_parameters={
+                    "threshold": 0.25,
+                    "min_speech_duration_ms": 100,
+                    "min_silence_duration_ms": 350,
+                    "speech_pad_ms": 250,
+                } if vad else None,
+                condition_on_previous_text=False,
+                no_speech_threshold=0.8 if vad else 0.85,
+                log_prob_threshold=-1.5,
+                compression_ratio_threshold=2.6,
+            )
+            return [{"start": float(s.start), "end": float(s.end), "text": s.text.strip()} for s in raw_s if s.text.strip()]
+
+        try:
+            segments = _run_transcribe(model, vad=True)
+        except Exception as stt_exc:
+            if "cuda" in str(stt_exc).lower() or "cublas" in str(stt_exc).lower():
+                model = get_whisper_model(force_cpu=True)
+                segments = _run_transcribe(model, vad=True)
+            else:
+                raise
+
+        if not segments:
+            segments = _run_transcribe(model, vad=False)
 
         if not segments:
             raise RuntimeError("No spoken dialogue was detected in this video.")
+
+        assign_segment_genders(src_wav_16k, segments, req.voice_gender)
 
         job.update({"progress": 48, "message": f"Translating {len(segments)} spoken line(s)..."})
         keys = get_gemini_keys()
@@ -342,8 +608,8 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
             seg["translated"] = tr
         job["segments"] = segments[:15]
 
-        # Stage 3: Making the new voice (parallelized 6x for fast long-video rendering)
-        job.update({"stage": 3, "progress": 55, "message": "Making the new dubbed voice (6x parallel)..."})
+        # Stage 3: Making the new voice (parallelized 12x for fast long-video rendering)
+        job.update({"stage": 3, "progress": 55, "message": "Making the new dubbed voice (12x parallel)..."})
         key_idx_ref = [0]
         total_segs = len(segments)
         seg_results: Dict[int, tuple] = {}
@@ -357,16 +623,17 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
 
         def _synth_one(idx: int, seg: dict):
             seg_wav = work_dir / f"seg_{idx:03d}.wav"
+            seg_gender = seg.get("gender", "male")
             used_gemini = False
             if req.voice_engine == "gemini" and keys:
-                used_gemini = tts_gemini_segment(seg["translated"], req.target_lang, req.voice_gender, keys, key_idx_ref, seg_wav)
+                used_gemini = tts_gemini_segment(seg["translated"], req.target_lang, seg_gender, keys, key_idx_ref, seg_wav)
             if not used_gemini:
-                tts_edge_segment(seg["translated"], req.target_lang, req.voice_gender, seg_wav)
+                tts_edge_segment(seg["translated"], req.target_lang, seg_gender, seg_wav)
 
             slot = max(0.8, (segments[idx + 1]["start"] - seg["start"] - 0.08) if idx + 1 < total_segs else (duration - seg["start"]))
             seg_dur = _wav_dur(seg_wav)
             if seg_dur > slot:
-                tempo = min(1.45, seg_dur / slot)
+                tempo = min(1.75, seg_dur / slot)
                 fitted = work_dir / f"seg_{idx:03d}_fit.wav"
                 subprocess.run(
                     ["ffmpeg", "-y", "-v", "error", "-i", str(seg_wav), "-af", f"atempo={tempo:.3f}", "-ar", "48000", "-ac", "2", str(fitted)],
@@ -376,7 +643,7 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
             return idx, seg["start"], seg_wav
 
         done_cnt = 0
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        with ThreadPoolExecutor(max_workers=12) as pool:
             futs = [pool.submit(_synth_one, i, s) for i, s in enumerate(segments)]
             for fut in as_completed(futs):
                 i, st, sw = fut.result()
@@ -394,6 +661,10 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
         bytes_per_frame = 4  # stereo 16-bit
         cursor_frames = 0
         total_frames = int(duration * sr)
+        duck_intervals: List[tuple] = [
+            (int(max(0.0, seg["start"] - 0.12) * sr), int(min(duration, seg["end"] + 0.15) * sr))
+            for seg in segments
+        ]
 
         with wave.open(str(voice_track), "wb") as wf:
             wf.setnchannels(2)
@@ -410,6 +681,7 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
                     pcm_data = sf_in.readframes(sf_in.getnframes())
                     n_frames = len(pcm_data) // bytes_per_frame
                     wf.writeframes(pcm_data)
+                    duck_intervals.append((cursor_frames, cursor_frames + n_frames))
                     cursor_frames += n_frames
 
             if cursor_frames < total_frames:
@@ -418,19 +690,24 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
         final_audio = work_dir / "final_audio.wav"
         norm_af = "loudnorm=I=-14:TP=-1.5:LRA=11" if duration <= 180 else "alimiter=limit=0.95,volume=1.15"
         if req.bg_mode == "keep":
-            # Strip center-channel original vocals (stereotools=mlev=0.05) while keeping stereo music/ambience softly ducked
+            duck_mask = work_dir / "duck_mask.wav"
+            write_duck_mask_wav(duck_mask, max(total_frames, cursor_frames), duck_intervals, sr=sr)
+            # Strip center vocals, scoop vocal-presence band, and gate-duck all speech spans so original voices don't leak
             bg_filter = (
                 f"[0:a]aformat=sample_rates=48000:channel_layouts=stereo,"
-                f"stereotools=mlev=0.05,lowpass=f=4500,highpass=f=120,volume=0.18,"
+                f"stereotools=mlev=0.02,"
+                f"equalizer=f=350:t=q:w=1.0:g=-6,equalizer=f=1000:t=q:w=0.7:g=-10,equalizer=f=2400:t=q:w=0.8:g=-12,"
+                f"lowpass=f=3800,highpass=f=90,volume=0.14,"
                 f"apad=whole_dur={duration:.3f},atrim=0:{duration:.3f}[bg];"
-                f"[1:a]aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[vo_sc][vo_mix];"
-                "[bg][vo_sc]sidechaincompress=threshold=0.015:ratio=8:attack=50:release=400[bg_d];"
+                f"[1:a]aformat=sample_rates=48000:channel_layouts=stereo[vo_mix];"
+                f"[2:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=0:{duration:.3f}[sc];"
+                "[bg][sc]sidechaincompress=threshold=0.01:ratio=20:attack=15:release=250[bg_d];"
                 f"[bg_d][vo_mix]amix=inputs=2:duration=first:normalize=0,{norm_af}[aout]"
             )
             subprocess.run(
                 [
                     "ffmpeg", "-y", "-v", "error",
-                    "-i", str(src_path), "-i", str(voice_track),
+                    "-i", str(src_path), "-i", str(voice_track), "-i", str(duck_mask),
                     "-filter_complex", bg_filter, "-map", "[aout]",
                     "-ar", "48000", "-ac", "2", str(final_audio),
                 ],
@@ -448,32 +725,76 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
                 timeout=ff_timeout,
             )
 
-        job.update({"progress": 94, "message": "Rendering final MP4..."})
-        mux_cmd = [
-            "ffmpeg", "-y", "-v", "error",
-            "-i", str(src_path), "-i", str(final_audio),
-            "-map", "0:v:0", "-map", "1:a:0",
-            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-            "-shortest",
-        ]
-        if src_path.stat().st_size < 200 * 1024 * 1024:
-            mux_cmd.extend(["-movflags", "+faststart"])
-        mux_cmd.append(str(out_path))
-        subprocess.run(
-            mux_cmd,
-            check=True,
-            timeout=ff_timeout,
-        )
+        if audio_only:
+            job.update({"progress": 94, "message": "Encoding fast dubbed audio..."})
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-i", str(final_audio),
+                    "-c:a", "aac", "-b:a", "128k",
+                    "-movflags", "+faststart",
+                    str(out_path),
+                ],
+                check=True,
+                timeout=ff_timeout,
+            )
+        else:
+            job.update({"progress": 94, "message": "Rendering final MP4..."})
+            if req.caption_blur:
+                blur_fc = _caption_blur_filter(req.caption_blur_band)
+                mux_cmd = [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-i", str(src_path), "-i", str(final_audio),
+                    "-filter_complex", blur_fc,
+                    "-map", "[vout]", "-map", "1:a:0",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "192k",
+                    "-shortest",
+                ]
+            else:
+                mux_cmd = [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-i", str(src_path), "-i", str(final_audio),
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                    "-shortest",
+                ]
+            if src_path.stat().st_size < 200 * 1024 * 1024:
+                mux_cmd.extend(["-movflags", "+faststart"])
+            mux_cmd.append(str(out_path))
+            subprocess.run(
+                mux_cmd,
+                check=True,
+                timeout=ff_timeout,
+            )
 
         size_mb = round(out_path.stat().st_size / (1024 * 1024), 2)
         job["output_path"] = str(out_path)
         job["all_segments"] = segments
+        job["duration"] = duration
+
+        job.update({"progress": 97, "message": "Generating YouTube title, description & tags..."})
+        lang_name = LANG_CONFIG.get(req.target_lang, {}).get("name", "Hindi")
+        orig_name = UPLOADS_META.get(req.upload_id, src_path.name)
+        try:
+            job["packaging"] = yt_packaging.generate_youtube_packaging(
+                segments=segments,
+                duration=duration,
+                target_lang_name=lang_name,
+                original_filename=orig_name,
+                gemini_keys=keys,
+            )
+        except Exception:
+            job["packaging"] = None
 
         job.update({
             "stage": 4,
             "status": "done",
             "progress": 100,
-            "message": f"Dubbed video ready! ({size_mb} MB)",
+            "audio_only": audio_only,
+            "caption_blur": bool(req.caption_blur),
+            "caption_blur_band": req.caption_blur_band,
+            "message": f"Dubbed {'audio' if audio_only else 'video'} ready! ({size_mb} MB)",
             "download_url": f"/media/dub/{out_filename}",
             "size_mb": size_mb,
         })
@@ -525,6 +846,24 @@ async def save_keys(request: Request):
     }
 
 
+UPLOADS_PENDING: Dict[str, dict] = {}
+
+
+def _finalize_uploaded_file(upload_id: str, safe_name: str, dest: Path) -> dict:
+    if not dest.exists() or dest.stat().st_size < 1000:
+        raise HTTPException(status_code=400, detail="Uploaded file was empty.")
+    meta = probe_media(dest)
+    UPLOADS_META[upload_id] = safe_name
+    UPLOADS_PATHS[upload_id] = dest
+    return {
+        "upload_id": upload_id,
+        "filename": safe_name,
+        "file_path": str(dest),
+        "duration": round(meta["duration"], 2),
+        "size_mb": round(dest.stat().st_size / (1024 * 1024), 2),
+    }
+
+
 @app.post("/api/dub/upload")
 async def upload_video(request: Request):
     raw_name = request.headers.get("x-filename", "video.mp4")
@@ -537,19 +876,57 @@ async def upload_video(request: Request):
         async for chunk in request.stream():
             f.write(chunk)
 
-    if not dest.exists() or dest.stat().st_size < 1000:
-        raise HTTPException(status_code=400, detail="Uploaded file was empty.")
+    return _finalize_uploaded_file(upload_id, safe_name, dest)
 
-    meta = probe_media(dest)
-    UPLOADS_META[upload_id] = safe_name
-    UPLOADS_PATHS[upload_id] = dest
-    return {
-        "upload_id": upload_id,
+
+@app.post("/api/dub/upload/init")
+async def upload_init(request: Request):
+    body = await request.json()
+    safe_name = Path(body.get("filename") or "video.mp4").name
+    ext = Path(safe_name).suffix.lower() or ".mp4"
+    upload_id = uuid.uuid4().hex[:10]
+    part_path = UPLOADS_DIR / f"{upload_id}{ext}.part"
+    part_path.write_bytes(b"")
+    UPLOADS_PENDING[upload_id] = {
         "filename": safe_name,
-        "file_path": str(dest),
-        "duration": round(meta["duration"], 2),
-        "size_mb": round(dest.stat().st_size / (1024 * 1024), 2),
+        "ext": ext,
+        "part_path": part_path,
+        "lock": asyncio.Lock(),
     }
+    return {"upload_id": upload_id, "chunk_size": 4 * 1024 * 1024}
+
+
+@app.post("/api/dub/upload/chunk")
+async def upload_chunk(request: Request):
+    upload_id = (request.headers.get("x-upload-id") or "").strip()
+    offset = int(request.headers.get("x-chunk-offset") or "0")
+    info = UPLOADS_PENDING.get(upload_id)
+    if not info:
+        raise HTTPException(status_code=404, detail="Upload session not found or expired.")
+    part_path: Path = info["part_path"]
+    if not part_path.exists():
+        raise HTTPException(status_code=404, detail="Upload temp file missing.")
+
+    payload = await request.body()
+    async with info["lock"]:
+        with open(part_path, "r+b") as f:
+            f.seek(offset)
+            f.write(payload)
+    return {"ok": True, "offset": offset, "written": len(payload)}
+
+
+@app.post("/api/dub/upload/finish")
+async def upload_finish(request: Request):
+    body = await request.json()
+    upload_id = (body.get("upload_id") or "").strip()
+    info = UPLOADS_PENDING.pop(upload_id, None)
+    if not info:
+        raise HTTPException(status_code=404, detail="Upload session not found.")
+    part_path: Path = info["part_path"]
+    dest = UPLOADS_DIR / f"{upload_id}{info['ext']}"
+    if part_path.exists():
+        part_path.replace(dest)
+    return _finalize_uploaded_file(upload_id, info["filename"], dest)
 
 
 @app.post("/api/dub/local")
@@ -589,6 +966,7 @@ async def start_dub(req: StartDubRequest):
         "progress": 5,
         "message": "Reading the sound of your video...",
         "target_lang": req.target_lang,
+        "filename": UPLOADS_META.get(req.upload_id, src_path.name),
         "created_at": time.time(),
     }
     loop = asyncio.get_running_loop()
@@ -604,6 +982,28 @@ async def get_dub_job(job_id: str):
     return job
 
 
+@app.post("/api/dub/jobs/{job_id}/youtube")
+async def regenerate_youtube_packaging(job_id: str):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    segments = job.get("all_segments") or job.get("segments") or []
+    if not segments:
+        raise HTTPException(status_code=400, detail="Transcript segments not available yet.")
+    lang_name = LANG_CONFIG.get(job.get("target_lang", "hi"), {}).get("name", "Hindi")
+    duration = float(job.get("duration") or 60.0)
+    orig_name = job.get("filename") or "video.mp4"
+    pkg = yt_packaging.generate_youtube_packaging(
+        segments=segments,
+        duration=duration,
+        target_lang_name=lang_name,
+        original_filename=orig_name,
+        gemini_keys=get_gemini_keys(),
+    )
+    job["packaging"] = pkg
+    return pkg
+
+
 @app.get("/media/dub/{filename}")
 async def media_dub(filename: str, request: Request, download: int = 0):
     safe_name = Path(filename).name
@@ -614,7 +1014,8 @@ async def media_dub(filename: str, request: Request, download: int = 0):
     headers = {"Accept-Ranges": "bytes"}
     if download:
         headers["Content-Disposition"] = f'attachment; filename="{safe_name}"'
-    return FileResponse(path=str(path), media_type="video/mp4", headers=headers)
+    media_type = "audio/mp4" if path.suffix.lower() == ".m4a" else "video/mp4"
+    return FileResponse(path=str(path), media_type=media_type, headers=headers)
 
 
 if __name__ == "__main__":

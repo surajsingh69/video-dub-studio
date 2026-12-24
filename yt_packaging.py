@@ -1,0 +1,329 @@
+import json
+import re
+import urllib.request
+from pathlib import Path
+from typing import Dict, List, Optional
+
+DESKTOP_LIMIT = 60
+MOBILE_LIMIT = 40
+HARD_LIMIT = 100
+
+VAGUE_WORDS = {
+    "amazing", "incredible", "insane", "crazy", "huge", "massive", "ultimate", "best",
+    "powerful", "secret", "revolutionary", "mindblowing", "epic", "perfect", "complete",
+    "everything",
+}
+
+STOP_WORDS = {
+    "the", "a", "an", "of", "for", "to", "in", "on", "and", "or", "is", "are", "was",
+    "were", "be", "been", "with", "your", "you", "my", "i", "this", "that", "it",
+    "how", "what", "why", "as", "at", "by", "from", "our", "we", "they", "them",
+    "he", "she", "but", "so", "if", "then", "than", "there", "here", "which", "who",
+    "when", "where", "not", "no", "yes", "do", "does", "did", "just", "really", "very",
+    "like", "about", "into", "over", "out", "up", "down", "can", "could", "will",
+    "would", "should", "have", "has", "had", "get", "got", "make", "made", "go",
+    "going", "went", "one", "two",
+}
+
+
+def _words(text: str) -> List[str]:
+    return re.findall(r"[a-z0-9'\u0900-\u097F]+", text.lower())
+
+
+def lint_title_pair(title: str, thumb: Optional[str] = None) -> dict:
+    """Score and lint a YouTube title + thumbnail text using yt-package rules."""
+    t = (title or "").strip()
+    n = len(t)
+    issues, good = [], []
+
+    if n > HARD_LIMIT:
+        issues.append(["length", f"{n} chars — exceeds YouTube's {HARD_LIMIT}-char hard limit"])
+    elif n > DESKTOP_LIMIT:
+        issues.append(["length", f"{n} chars — desktop search truncates near {DESKTOP_LIMIT}"])
+    else:
+        good.append(f"{n} chars (fits {DESKTOP_LIMIT}-char desktop cut)")
+
+    if n > MOBILE_LIMIT:
+        head = t[:MOBILE_LIMIT].rsplit(" ", 1)[0]
+        issues.append(["mobile", f'mobile shows "{head}..." — check subject survives'])
+
+    caps = [w for w in t.split() if len(w) > 2 and w.isupper()]
+    if len(caps) > 2:
+        issues.append(["shouting", f"{len(caps)} all-caps words (max 2)"])
+    elif caps:
+        good.append(f"{len(caps)} all-caps word for emphasis")
+
+    vague = [w for w in _words(t) if w in VAGUE_WORDS]
+    if vague:
+        issues.append(["vague", f"avoid vague words ({', '.join(sorted(set(vague)))})"])
+
+    nums = re.findall(r"\d[\d,.]*%?", t)
+    if nums:
+        good.append(f"concrete figure ({', '.join(nums[:3])})")
+    else:
+        issues.append(["no-number", "no number, date, or concrete figure"])
+
+    if t.endswith("?"):
+        good.append("open question hook")
+
+    front = [w for w in _words(t)[:3] if w not in STOP_WORDS]
+    if not front:
+        issues.append(["front-load", "first 3 words are filler — move subject forward"])
+
+    if thumb:
+        tw = set(_words(t)) - STOP_WORDS
+        hw = set(_words(thumb)) - STOP_WORDS
+        shared = tw & hw
+        if shared:
+            issues.append(["duplicate", f"thumbnail repeats title on {', '.join(sorted(shared))}"])
+        else:
+            good.append("thumbnail and title use distinct words")
+        if len(_words(thumb)) > 3:
+            issues.append(["thumb-length", f"{len(_words(thumb))} thumbnail words (max 3)"])
+
+    score = max(0, min(100, 100 - 14 * len(issues) + 4 * len(good)))
+    return {"title": t, "chars": n, "score": score, "issues": issues, "good": good}
+
+
+def _fmt_mmss(sec: float) -> str:
+    t = max(0, int(sec))
+    h, m, s = t // 3600, (t % 3600) // 60, t % 60
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def _keywords(text: str) -> set:
+    return {w for w in re.findall(r"[a-z'\u0900-\u097F]{4,}", text.lower()) if w not in STOP_WORDS}
+
+
+def build_validated_chapters(segments: List[dict], duration: float, target: int = 7) -> List[dict]:
+    """
+    Build YouTube chapters from pause gaps + vocabulary shift (yt-chapters rules):
+    starts at 0:00, >= 3 chapters, each >= 10 seconds long.
+    """
+    if duration < 30.0 or len(segments) < 4:
+        return []
+
+    cues = [
+        (
+            float(s["start"]),
+            float(s["end"]),
+            (s.get("text") or s.get("translated") or "").strip(),
+        )
+        for s in segments
+    ]
+    dur = max(duration, cues[-1][1])
+    cand = []
+    for i in range(1, len(cues)):
+        gap = max(0.0, cues[i][0] - cues[i - 1][1])
+        before = " ".join(c[2] for c in cues[max(0, i - 10) : i])
+        after = " ".join(c[2] for c in cues[i : i + 10])
+        kb, ka = _keywords(before), _keywords(after)
+        shift = 1.0 - (len(kb & ka) / len(kb | ka)) if (kb | ka) else 0.0
+        cand.append((gap * 1.6 + shift * 3.2, cues[i][0], i))
+
+    cand.sort(reverse=True)
+    picked = [0.0]
+    min_len = 10.0
+    for _, t, _ in cand:
+        if len(picked) >= target:
+            break
+        if all(abs(t - p) >= min_len for p in picked) and (dur - t) >= min_len:
+            picked.append(t)
+
+    picked.sort()
+    if len(picked) < 3:
+        return []
+
+    chapters = []
+    for n, t in enumerate(picked):
+        end = picked[n + 1] if n + 1 < len(picked) else dur
+        if (end - t) < min_len:
+            return []
+        span_txt = " ".join(c[2] for c in cues if c[0] >= t and c[1] <= end)
+        kw = list(_keywords(span_txt))
+        kw.sort(key=lambda w: -span_txt.lower().count(w))
+        draft = " ".join(w.capitalize() for w in kw[:3]) or f"Part {n + 1}"
+        chapters.append({
+            "start": round(t, 2),
+            "label": "0:00" if n == 0 else _fmt_mmss(t),
+            "title": draft,
+            "seconds": round(end - t, 2),
+        })
+    return chapters
+
+
+def _pick_distinct_thumb(titles: List[str], candidate_thumb: str, target_lang_name: str) -> str:
+    words = [w for w in re.split(r"\s+", (candidate_thumb or "").strip()) if w]
+    top_title = titles[0] if titles else ""
+    title_words = set(_words(top_title)) - STOP_WORDS
+    distinct = [w for w in words if re.sub(r"[^\w]", "", w).lower() not in title_words]
+    if len(distinct) >= 2:
+        return " ".join(distinct[:3]).upper()
+    for fallback in ("WATCH FULL STORY", "REAL TRUTH INSIDE", "MUST WATCH NOW", "SEE WHAT HAPPENED"):
+        f_words = [w for w in fallback.split() if w.lower() not in title_words]
+        if len(f_words) >= 2:
+            return " ".join(f_words[:3])
+    return "WATCH NOW"
+
+
+def generate_youtube_packaging(
+    segments: List[dict],
+    duration: float,
+    target_lang_name: str,
+    original_filename: str,
+    gemini_keys: List[str],
+) -> dict:
+    """
+    Generate YouTube title options (scored with yt-package), thumbnail text (<=3 words, no title overlap),
+    SEO description + 3 search queries (yt-seo), validated chapters (yt-chapters), and up to 15 tags.
+    """
+    orig_excerpt = " ".join((s.get("text") or "").strip() for s in segments[:28])[:1600]
+    tr_excerpt = " ".join((s.get("translated") or "").strip() for s in segments[:20])[:1200]
+    chapters = build_validated_chapters(segments, duration)
+    clean_name = re.sub(r"[_\-]+", " ", Path(original_filename or "video").stem).strip()
+    clean_name = re.sub(r"\b[0-9a-f]{8,}\b", "", clean_name).strip()
+    dur_min = max(1, round(duration / 60.0))
+
+    if gemini_keys:
+        chap_hint = (
+            "Detected chapter timestamps (provide one concise 2-5 word title for each timestamp in 'chapter_titles'): "
+            + ", ".join(c["label"] for c in chapters)
+            if chapters
+            else "No chapters needed (video too short or single topic)."
+        )
+        prompt = (
+            f"You are a YouTube packaging & SEO specialist applying yt-package, yt-seo, and yt-chapters rules.\n"
+            f"Target audience language: {target_lang_name}.\n"
+            f"Rules you MUST follow:\n"
+            f"1. Write 6 title candidates (primarily in English or {target_lang_name}—whichever fits search best, clearly indicating {target_lang_name} where helpful):\n"
+            f"   - Under 58 characters (keep the core subject within the first 40 characters for mobile).\n"
+            f"   - Max 2 ALL-CAPS words.\n"
+            f"   - NO vague filler words (never use: amazing, incredible, insane, crazy, huge, massive, ultimate, best, powerful, secret, revolutionary, epic, perfect, complete, everything).\n"
+            f"   - Never invent fake numbers or claims not present in the transcript.\n"
+            f"2. Write 'thumb_text': MAXIMUM 3 WORDS, high contrast, MUST NOT repeat any non-stop word used in your top titles.\n"
+            f"3. Write 'search_queries': exactly 3 realistic search queries a viewer types to find this video.\n"
+            f"4. Write 'description_intro': 2 crisp opening lines (above the fold) that directly state what the viewer gets using those search query words, followed by 1 short paragraph explaining who it is for.\n"
+            f"5. {chap_hint}\n"
+            f"6. Write 'tags': up to 15 targeted tags (disambiguation, topic names, {target_lang_name} dub keywords; no spam).\n"
+            f"Return ONLY valid JSON with keys: titles, thumb_text, search_queries, description_intro, chapter_titles, tags.\n"
+            f"Filename hint: {clean_name or 'video'} (duration ~{dur_min} min)\n"
+            f"Source transcript: {orig_excerpt}\n"
+            f"Translated sample: {tr_excerpt}"
+        )
+        body = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json"},
+        }
+        for key in gemini_keys[:6]:
+            for g_model in ("gemini-3-flash-preview", "gemini-2.5-flash"):
+                try:
+                    req = urllib.request.Request(
+                        f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent",
+                        data=json.dumps(body).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "x-goog-api-key": key},
+                    )
+                    with urllib.request.urlopen(req, timeout=30) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    raw_txt = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                    if raw_txt.startswith("```"):
+                        raw_txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_txt, flags=re.DOTALL).strip()
+                    pkg = json.loads(raw_txt)
+                    raw_titles = [str(t).strip()[:100] for t in (pkg.get("titles") or []) if str(t).strip()]
+                    if not raw_titles:
+                        continue
+                    thumb_text = _pick_distinct_thumb(raw_titles, str(pkg.get("thumb_text") or ""), target_lang_name)
+                    scored = [lint_title_pair(t, thumb_text) for t in raw_titles]
+                    scored.sort(key=lambda r: (-r["score"], r["chars"]))
+                    best_title = scored[0]["title"]
+                    thumb_text = _pick_distinct_thumb([best_title], thumb_text, target_lang_name)
+                    scored = [lint_title_pair(r["title"], thumb_text) for r in scored]
+                    scored.sort(key=lambda r: (-r["score"], r["chars"]))
+
+                    chap_titles = [
+                        re.sub(r"^\d+:\d+(?::\d+)?\s*[-–—:]?\s*", "", str(x).strip()).strip()
+                        for x in (pkg.get("chapter_titles") or [])
+                    ]
+                    if chapters and len(chap_titles) == len(chapters):
+                        for c, ct in zip(chapters, chap_titles):
+                            if ct:
+                                c["title"] = ct[:60]
+
+                    chapters_text = "\n".join(f"{c['label']} {c['title']}" for c in chapters)
+                    desc_intro = str(pkg.get("description_intro") or "").strip()
+                    desc = f"{desc_intro}\n\nChapters:\n{chapters_text}" if chapters_text else desc_intro
+
+                    queries = [str(q).strip() for q in (pkg.get("search_queries") or []) if str(q).strip()][:3]
+                    tags_seen = set()
+                    tags = []
+                    for t in (pkg.get("tags") or []):
+                        ts = str(t).strip()
+                        if ts and ts.lower() not in tags_seen:
+                            tags_seen.add(ts.lower())
+                            tags.append(ts[:40])
+                        if len(tags) >= 15:
+                            break
+
+                    return {
+                        "title": scored[0]["title"],
+                        "title_options": scored[:3],
+                        "thumb_text": thumb_text,
+                        "description": desc,
+                        "tags": tags,
+                        "chapters": chapters_text,
+                        "search_queries": queries,
+                        "source": "gemini+yt-package",
+                    }
+                except Exception:
+                    continue
+
+    # Deterministic rule-based fallback using transcript keywords + yt-package/yt-seo/yt-chapters
+    kw_counts: Dict[str, int] = {}
+    for w in _keywords(orig_excerpt):
+        kw_counts[w] = kw_counts.get(w, 0) + 1
+    top_kws = [w.capitalize() for w, _ in sorted(kw_counts.items(), key=lambda x: -x[1])[:5]]
+    topic = " ".join(top_kws[:3]) or (clean_name[:32] if clean_name else "Full Video")
+
+    candidates = [
+        f"{topic} — Explained in {target_lang_name} ({dur_min} Min)",
+        f"{topic}: Full {target_lang_name} Dubbed Breakdown",
+        f"How {topic} Works — {target_lang_name} Dub",
+    ]
+    thumb_text = _pick_distinct_thumb(candidates, f"IN {target_lang_name}", target_lang_name)
+    scored = [lint_title_pair(c, thumb_text) for c in candidates]
+    scored.sort(key=lambda r: (-r["score"], r["chars"]))
+
+    chapters_text = "\n".join(f"{c['label']} {c['title']}" for c in chapters)
+    desc_parts = [
+        f"Watch {topic} translated and dubbed clearly into {target_lang_name} ({dur_min} min).",
+        f"Full spoken {target_lang_name} audio covering {', '.join(top_kws[:4]) or topic}.",
+    ]
+    if chapters_text:
+        desc_parts.append(f"\nChapters:\n{chapters_text}")
+
+    tags = []
+    for cand in [
+        topic,
+        f"{topic} {target_lang_name}",
+        f"{target_lang_name} dubbed",
+        f"explained in {target_lang_name}",
+        *[k.lower() for k in top_kws],
+        f"{target_lang_name} translation",
+    ]:
+        c = cand.strip()
+        if c and c.lower() not in {x.lower() for x in tags}:
+            tags.append(c[:40])
+
+    return {
+        "title": scored[0]["title"],
+        "title_options": scored[:3],
+        "thumb_text": thumb_text,
+        "description": "\n".join(desc_parts),
+        "tags": tags[:15],
+        "chapters": chapters_text,
+        "search_queries": [
+            f"{topic} in {target_lang_name}".lower(),
+            f"{topic} {target_lang_name} dubbed".lower(),
+            f"{topic} explained".lower(),
+        ],
+        "source": "rule+yt-package",
+    }

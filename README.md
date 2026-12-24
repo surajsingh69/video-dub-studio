@@ -10,4 +10,147 @@ pinned: false
 
 # Video Language Dubbing Studio
 
-Upload any video and dub it into your preferred language (Hindi, English, Urdu, Tamil, Telugu, Spanish, French, Arabic, Japanese, etc.) with automatic YouTube packaging, thumbnail generation, and scheduled YouTube upload.
+Dub any video into **14 languages** (Hindi, English, Urdu, Tamil, Telugu, Bengali, Marathi, Spanish, French, Arabic, Japanese, Korean, Portuguese, German) with **automatic male/female speaker matching**, **background music preservation**, **caption blur**, **fast audio-only browser upload/remux**, and **auto-generated YouTube Title, Thumbnail Text, SEO Description, Chapters & Tags**.
+
+---
+
+## Key Features
+
+- **Auto Male & Female Voice Matching (`Auto (Match)`)**: Detects each speaker's pitch per segment using YIN fundamental-frequency estimation (`app.py`) and matches male/female voices automatically, or lets you force `Male` / `Female`.
+- **Unlimited Free TTS + Optional Gemini AI**: Uses Microsoft Edge Neural voices (`edge-tts`) with Google Translate TTS fallback (zero API limits), or optional Gemini TTS (`gemini-2.5-flash-preview-tts`).
+- **Fast Audio-Only Upload & Local Remux**: For videos over 15 MB, extracts only the audio track locally in the browser using `ffmpeg.wasm`, uploads in 3× parallel 4 MB chunks, and remuxes the dubbed audio back onto your original video locally (up to ~25× smaller transfer).
+- **Caption Blur (`Off` / `Bottom` / `Wide` / `Top`)**: Blurs out existing burned-in subtitles on the final MP4.
+- **Auto YouTube Packaging (`yt_packaging.py`)**: Generates scored title options (≤60-char desktop / ≤40-char mobile checks), ≤3-word non-overlapping thumbnail text, SEO description, validated `0:00` chapters, and up to 15 targeted tags with 1-click Copy & Regenerate.
+- **Local + 1-Click Kaggle Hosting**: Run locally on your own machine or deploy with 1 click to a free private Kaggle Notebook (30 GB RAM) via Cloudflare Tunnel.
+
+---
+
+## 1. Prerequisites
+
+- **Python 3.10+** (tested on Python 3.11 – 3.14)
+- **FFmpeg & FFprobe** installed and available on `PATH`
+  - **Windows**: `winget install Gyan.FFmpeg` (or download from [ffmpeg.org](https://ffmpeg.org/download.html))
+  - **macOS**: `brew install ffmpeg`
+  - **Ubuntu / Debian**: `sudo apt-get update && sudo apt-get install -y ffmpeg`
+
+---
+
+## 2. Local Installation & Setup
+
+### Step 1: Clone the repository
+```bash
+git clone https://github.com/surajsingh69/video-dub-studio.git
+cd video-dub-studio
+```
+
+### Step 2: Create a virtual environment & install dependencies
+**Windows (PowerShell):**
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+**macOS / Linux:**
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+### Step 3: (Optional) Add Gemini API Keys
+The studio works out of the box with **free Edge Neural voices** and **Google Translate**.
+For higher-quality natural translation, Gemini TTS voices, and AI-written YouTube titles/descriptions/tags:
+
+1. Get a free API key from [Google AI Studio](https://aistudio.google.com/apikey).
+2. Either:
+   - Copy `gemini_keys.example.txt` to `gemini_keys.txt` and paste one key per line, **or**
+   - Set the environment variable `GEMINI_API_KEYS="AIzaSy...,AIzaSy..."`, **or**
+   - Click **Gemini Keys** in the web UI after starting the app.
+
+> `gemini_keys.txt` is listed in `.gitignore` and will never be committed to Git.
+
+### Step 4: Run the app
+- **Windows (1-click)**: Double-click `start.bat` (opens `http://127.0.0.1:8001` automatically).
+- **Command line (Windows / macOS / Linux)**:
+  ```bash
+  python app.py
+  ```
+  Then open **http://127.0.0.1:8001** in your browser.
+
+---
+
+## 3. Free Personal Cloud Hosting on Kaggle (1-Click, No Local CPU Load)
+
+If you want to run Whisper + FFmpeg on Kaggle's free **30 GB RAM** servers instead of your own PC:
+
+### One-Time Setup
+1. Install the Kaggle CLI package:
+   ```bash
+   pip install kaggle
+   ```
+2. Download your API token (`kaggle.json`) from **Kaggle → Settings → API → Create New Token** and save it to:
+   - **Windows**: `C:\Users\<YourUsername>\.kaggle\kaggle.json`
+   - **macOS / Linux**: `~/.kaggle/kaggle.json` (`chmod 600 ~/.kaggle/kaggle.json`)
+
+### Launch
+- **Windows**: Double-click `start_kaggle.bat`
+- **Command line**:
+  ```bash
+  python deploy_kaggle.py
+  ```
+
+What it does automatically:
+1. Bundles `app.py`, `yt_packaging.py`, `static/`, `requirements.txt`, and (optionally) `gemini_keys.txt` into a **private** Kaggle script kernel with Internet enabled.
+2. Installs any missing packages on Kaggle, starts Uvicorn + Cloudflare Tunnel, verifies `/health`, saves the active URL in `temp/kaggle_url.txt`, and opens it in your browser.
+3. Subsequent runs reuse the live session instantly if it is still active.
+
+Useful flags:
+- `--redeploy` — force a fresh push to Kaggle
+- `--gpu` — request a Kaggle GPU (uses CUDA `float16` for faster Whisper transcription)
+- `--no-keys` — deploy without uploading local `gemini_keys.txt`
+- `--no-browser` — print the live URL without opening a browser tab
+
+---
+
+## 4. Docker Setup
+
+```bash
+docker build -t video-dub-studio .
+docker run -d -p 10000:10000 \
+  -e WHISPER_MODEL=base \
+  -e GEMINI_API_KEYS="AIzaSy..." \
+  --name video-dub-studio \
+  video-dub-studio
+```
+Open **http://127.0.0.1:10000**.
+
+---
+
+## 5. Environment Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `WHISPER_MODEL` | `base` (local) / `tiny` (when `PORT` is set) | Whisper model size (`tiny`, `base`, `small`, `medium`, `large-v3`) |
+| `GEMINI_API_KEYS` | *(empty)* | Comma- or newline-separated Gemini API keys (fallback: `gemini_keys.txt`) |
+| `PORT` | `8001` | Server listen port |
+| `HOST` | `127.0.0.1` (`0.0.0.0` if `PORT` is set) | Server bind host |
+
+---
+
+## Project Structure
+
+```text
+├── app.py                     # FastAPI backend, Whisper STT, YIN speaker gender detection, TTS & FFmpeg pipeline
+├── yt_packaging.py            # YouTube title linter, thumbnail text, SEO description, chapters & tags generator
+├── deploy_kaggle.py           # 1-click private Kaggle deployer + Cloudflare Tunnel auto-launcher
+├── static/
+│   ├── index.html             # Web UI (Fast Audio-Only ffmpeg.wasm uploader, Caption Blur, YouTube Packaging)
+│   └── vendor/                # Self-hosted ffmpeg.wasm UMD loader & worker scripts
+├── start.bat                  # Windows 1-click local launcher
+├── start_kaggle.bat           # Windows 1-click Kaggle launcher
+├── start_public.bat           # Windows local server + Cloudflare Quick Tunnel launcher
+├── Dockerfile                 # Container image (Python 3.11 + FFmpeg)
+├── requirements.txt           # Core Python dependencies
+└── gemini_keys.example.txt    # Template for optional Gemini API keys
+```

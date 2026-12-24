@@ -6,6 +6,7 @@
   <title>Video Language Dubbing Studio</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" rel="stylesheet" />
+  <script src="/static/vendor/ffmpeg.js"></script>
   <style>
     @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
     body { font-family: 'Plus Jakarta Sans', sans-serif; background: #faf6ee; color: #1f2937; }
@@ -52,6 +53,12 @@
       <div id="uploadProgWrap" class="hidden w-full h-2 bg-amber-100 rounded-full overflow-hidden">
         <div id="uploadProgBar" class="h-full bg-amber-500 transition-all duration-150" style="width: 0%"></div>
       </div>
+      <div class="flex items-center justify-between text-xs text-gray-600 px-1">
+        <label class="inline-flex items-center gap-2 cursor-pointer select-none">
+          <input id="fastAudioToggle" type="checkbox" checked class="accent-amber-500 w-3.5 h-3.5" />
+          <span><strong class="text-gray-800">Fast Audio-Only Upload</strong> (up to 25x faster — extracts audio locally &amp; remuxes after dubbing)</span>
+        </label>
+      </div>
       <div class="flex gap-2 items-center pt-1">
         <input id="localPathInput" type="text" placeholder="Instant 0s Load: paste local file path (e.g. D:\movies\video.mp4)"
           class="flex-1 rounded-xl border border-gray-300 px-3 py-2 text-xs bg-white focus:outline-none focus:border-amber-500"
@@ -92,9 +99,10 @@
           <span class="num-badge w-6 h-6 rounded-md text-xs flex items-center justify-center">3</span>
           <span class="font-bold text-gray-900">Voice style</span>
         </div>
-        <div class="flex gap-2">
-          <button type="button" id="genderMaleBtn" onclick="setGender('male')" class="btn-choice active flex-1 py-2 rounded-xl text-sm">Male</button>
-          <button type="button" id="genderFemaleBtn" onclick="setGender('female')" class="btn-choice flex-1 py-2 rounded-xl text-sm">Female</button>
+        <div class="flex flex-wrap gap-2">
+          <button type="button" id="genderAutoBtn" onclick="setGender('auto')" class="btn-choice active flex-1 py-2 px-2 rounded-xl text-xs whitespace-nowrap" title="Automatically matches male and female speakers">Auto (Match)</button>
+          <button type="button" id="genderMaleBtn" onclick="setGender('male')" class="btn-choice flex-1 py-2 rounded-xl text-xs">Male</button>
+          <button type="button" id="genderFemaleBtn" onclick="setGender('female')" class="btn-choice flex-1 py-2 rounded-xl text-xs">Female</button>
           <select id="voiceEngine" onchange="refreshKeys()" class="rounded-xl border border-gray-300 px-2.5 py-2 text-xs font-semibold bg-white">
             <option value="edge" selected>Unlimited Free (Edge Neural • ∞)</option>
             <option value="gemini">Gemini AI (Best • Auto-Fallback ∞)</option>
@@ -103,18 +111,34 @@
       </div>
     </section>
 
-    <!-- Step 4: Old sound in the back -->
-    <section class="card rounded-2xl p-4 space-y-2.5">
-      <div class="flex items-center justify-between">
-        <div class="flex items-center gap-2.5">
-          <span class="num-badge w-6 h-6 rounded-md text-xs flex items-center justify-center">4</span>
-          <span class="font-bold text-gray-900">Old sound in the back</span>
+    <!-- Step 4: Old sound + Caption Blur -->
+    <section class="card rounded-2xl p-4 grid sm:grid-cols-2 gap-4">
+      <div class="space-y-2.5">
+        <div class="flex items-center justify-between">
+          <div class="flex items-center gap-2.5">
+            <span class="num-badge w-6 h-6 rounded-md text-xs flex items-center justify-center">4</span>
+            <span class="font-bold text-gray-900">Old sound in the back</span>
+          </div>
+          <span class="text-xs text-gray-500">Music &amp; noise</span>
         </div>
-        <span class="text-xs text-gray-500">Music and background noise</span>
+        <div class="flex gap-2">
+          <button type="button" id="bgKeepBtn" onclick="setBgMode('keep')" class="btn-choice active flex-1 py-2 rounded-xl text-xs">Keep a little</button>
+          <button type="button" id="bgRemoveBtn" onclick="setBgMode('remove')" class="btn-choice flex-1 py-2 rounded-xl text-xs">Remove it</button>
+        </div>
       </div>
-      <div class="flex gap-2.5">
-        <button type="button" id="bgKeepBtn" onclick="setBgMode('keep')" class="btn-choice active px-5 py-2 rounded-xl text-sm">Keep a little</button>
-        <button type="button" id="bgRemoveBtn" onclick="setBgMode('remove')" class="btn-choice px-5 py-2 rounded-xl text-sm">Remove it</button>
+
+      <div class="space-y-2.5">
+        <div class="flex items-center justify-between">
+          <span class="font-bold text-gray-900 text-sm"><i class="fas fa-eye-slash text-amber-500 mr-1.5"></i>Blur old captions</span>
+          <span class="text-xs text-gray-500">Hide burned-in subs</span>
+        </div>
+        <div class="flex gap-1.5">
+          <button type="button" id="blurOffBtn" onclick="setCaptionBlur('off')" class="btn-choice active flex-1 py-2 rounded-xl text-xs">Off</button>
+          <button type="button" id="blurBottomBtn" onclick="setCaptionBlur('bottom')" class="btn-choice flex-1 py-2 rounded-xl text-xs">Bottom</button>
+          <button type="button" id="blurWideBtn" onclick="setCaptionBlur('wide')" class="btn-choice flex-1 py-2 rounded-xl text-xs">Wide</button>
+          <button type="button" id="blurTopBtn" onclick="setCaptionBlur('top')" class="btn-choice flex-1 py-2 rounded-xl text-xs">Top</button>
+        </div>
+        <p id="blurHint" class="hidden text-[11px] text-amber-700">Applies blur to the final video. (For very long &gt;100 MB videos, uncheck Fast Audio-Only above for faster server blur.)</p>
       </div>
     </section>
 
@@ -186,17 +210,200 @@
       <a id="downloadLink" href="#" class="block text-center bg-amber-400 hover:bg-amber-500 text-gray-900 font-bold py-3 rounded-xl text-sm transition">
         <i class="fas fa-download mr-1.5"></i> Download Dubbed MP4
       </a>
+      <a id="downloadAudioLink" href="#" class="hidden block text-center bg-gray-100 hover:bg-gray-200 text-gray-800 font-semibold py-2 rounded-xl text-xs transition">
+        <i class="fas fa-music mr-1.5"></i> Download Dubbed Audio (.m4a)
+      </a>
+
+      <!-- Auto YouTube Packaging (yt-package / yt-seo / yt-chapters) -->
+      <div id="ytPkgBox" class="hidden border-t border-gray-200 pt-4 mt-2 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h4 class="font-bold text-gray-900 text-sm flex items-center gap-1.5">
+              <i class="fab fa-youtube text-red-600"></i> YouTube Title, Description &amp; Tags
+            </h4>
+            <p class="text-[11px] text-gray-500">Auto-generated with <span class="font-semibold">yt-package</span>, <span class="font-semibold">yt-seo</span> &amp; <span class="font-semibold">yt-chapters</span></p>
+          </div>
+          <div class="flex items-center gap-2">
+            <button type="button" onclick="regenerateYtPkg()" id="ytRegenBtn" class="text-xs font-semibold px-2.5 py-1.5 rounded-lg bg-gray-100 hover:bg-gray-200 text-gray-700 transition">
+              <i class="fas fa-rotate mr-1"></i> Regenerate
+            </button>
+            <button type="button" onclick="copyAllYtPkg(this)" class="text-xs font-bold px-3 py-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 border border-amber-300 text-amber-900 transition">
+              <i class="fas fa-copy mr-1"></i> Copy All
+            </button>
+          </div>
+        </div>
+
+        <div id="ytTitlePills" class="flex flex-wrap gap-1.5"></div>
+
+        <div class="grid sm:grid-cols-3 gap-2.5">
+          <div class="sm:col-span-2 space-y-1">
+            <div class="flex items-center justify-between text-xs">
+              <label for="ytTitleInput" class="font-bold text-gray-700">Title <span id="ytTitleMeta" class="font-normal text-gray-500"></span></label>
+              <button type="button" onclick="copyField('ytTitleInput', this)" class="text-sky-700 hover:underline font-semibold">Copy</button>
+            </div>
+            <input id="ytTitleInput" type="text" class="w-full rounded-xl border border-gray-300 px-3 py-2 text-xs font-semibold bg-white focus:outline-none focus:border-amber-500" />
+          </div>
+
+          <div class="space-y-1">
+            <div class="flex items-center justify-between text-xs">
+              <label for="ytThumbInput" class="font-bold text-gray-700">Thumbnail Text (≤3 words)</label>
+              <button type="button" onclick="copyField('ytThumbInput', this)" class="text-sky-700 hover:underline font-semibold">Copy</button>
+            </div>
+            <input id="ytThumbInput" type="text" class="w-full rounded-xl border border-gray-300 px-3 py-2 text-xs font-extrabold uppercase bg-amber-50/50 focus:outline-none focus:border-amber-500" />
+          </div>
+        </div>
+
+        <div class="space-y-1">
+          <div class="flex items-center justify-between text-xs">
+            <label for="ytDescInput" class="font-bold text-gray-700">SEO Description &amp; Chapters</label>
+            <button type="button" onclick="copyField('ytDescInput', this)" class="text-sky-700 hover:underline font-semibold">Copy</button>
+          </div>
+          <textarea id="ytDescInput" rows="5" class="w-full rounded-xl border border-gray-300 p-2.5 text-xs bg-white focus:outline-none focus:border-amber-500"></textarea>
+        </div>
+
+        <div class="space-y-1">
+          <div class="flex items-center justify-between text-xs">
+            <label for="ytTagsInput" class="font-bold text-gray-700">Tags <span id="ytTagsCount" class="font-normal text-gray-500"></span></label>
+            <button type="button" onclick="copyField('ytTagsInput', this)" class="text-sky-700 hover:underline font-semibold">Copy</button>
+          </div>
+          <input id="ytTagsInput" type="text" class="w-full rounded-xl border border-gray-300 px-3 py-2 text-xs bg-white focus:outline-none focus:border-amber-500" />
+        </div>
+      </div>
     </section>
   </main>
 
   <script>
     let uploadedId = '';
-    let voiceGender = 'male';
+    let uploadedAudioOnly = false;
+    let selectedSourceFile = null;
+    let lastBlobUrl = '';
+    let _ffInstance = null;
+    let _ffMountedDir = false;
+    let voiceGender = 'auto';
     let bgMode = 'keep';
+    let captionBlurBand = 'off';
+    let currentJobId = '';
     let pollTimer = null;
+
+    async function getBrowserFFmpeg() {
+      if (_ffInstance) return _ffInstance;
+      if (!window.FFmpegWASM || !window.FFmpegWASM.FFmpeg) {
+        throw new Error('Browser FFmpeg not loaded');
+      }
+      const { FFmpeg } = window.FFmpegWASM;
+      const ff = new FFmpeg();
+      await ff.load({
+        classWorkerURL: location.origin + '/static/vendor/814.ffmpeg.js',
+        coreURL: 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm/ffmpeg-core.js',
+        wasmURL: 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm/ffmpeg-core.wasm',
+      });
+      _ffInstance = ff;
+      return ff;
+    }
+
+    async function mountSourceFile(ff, file) {
+      if (_ffMountedDir) {
+        try { await ff.unmount('/in'); } catch (e) {}
+      } else {
+        try { await ff.createDir('/in'); } catch (e) {}
+      }
+      await ff.mount('WORKERFS', { files: [file] }, '/in');
+      _ffMountedDir = true;
+    }
+
+    async function extractAudioLocally(file, onStatus) {
+      onStatus('Loading fast local audio extractor (first time ~10s)...');
+      const ff = await getBrowserFFmpeg();
+      await mountSourceFile(ff, file);
+
+      onStatus(`Extracting audio from ${file.name} locally (0 upload of video)...`);
+      let outName = 'audio.mka';
+      let outBytes = null;
+      try {
+        await ff.exec(['-i', '/in/' + file.name, '-vn', '-c:a', 'copy', outName]);
+        outBytes = await ff.readFile(outName);
+      } catch (e) {
+        outBytes = null;
+      }
+      if (!outBytes || outBytes.byteLength < 1000) {
+        try { await ff.deleteFile(outName); } catch (e) {}
+        outName = 'audio.m4a';
+        await ff.exec(['-i', '/in/' + file.name, '-vn', '-ac', '2', '-ar', '48000', '-c:a', 'aac', '-b:a', '64k', outName]);
+        outBytes = await ff.readFile(outName);
+      }
+      try { await ff.deleteFile(outName); } catch (e) {}
+      return new File([outBytes.buffer], file.name.replace(/\.[^.]+$/, '') + (outName.endsWith('.mka') ? '.mka' : '.m4a'), {
+        type: 'audio/mp4'
+      });
+    }
+
+    async function muxDubbedAudioLocally(file, audioUrl, onStatus, blurBand) {
+      onStatus('Downloading dubbed audio & combining with your video locally...');
+      const resp = await fetch(audioUrl);
+      if (!resp.ok) throw new Error('Could not download dubbed audio');
+      const audioBuf = new Uint8Array(await resp.arrayBuffer());
+
+      const ff = await getBrowserFFmpeg();
+      await mountSourceFile(ff, file);
+      await ff.writeFile('dubbed_in.m4a', audioBuf);
+
+      const outName = 'dubbed_out.mp4';
+      const bands = { bottom: [0.78, 0.20], wide: [0.70, 0.28], top: [0.02, 0.18] };
+      let blurredOk = false;
+
+      if (blurBand && blurBand !== 'off' && bands[blurBand]) {
+        const [y, h] = bands[blurBand];
+        const fc = `[0:v]split[m][c];[c]crop=iw:trunc(ih*${h}/2)*2:0:trunc(ih*${y}/2)*2,boxblur=14:2[b];[m][b]overlay=0:trunc(H*${y}/2)*2[vout]`;
+        onStatus(`Applying ${blurBand} caption blur & combining audio locally...`);
+        try {
+          await ff.exec([
+            '-i', '/in/' + file.name,
+            '-i', 'dubbed_in.m4a',
+            '-filter_complex', fc,
+            '-map', '[vout]',
+            '-map', '1:a:0',
+            '-c:v', 'libx264',
+            '-preset', 'ultrafast',
+            '-crf', '24',
+            '-pix_fmt', 'yuv420p',
+            '-c:a', 'copy',
+            '-movflags', '+faststart',
+            '-shortest',
+            outName
+          ]);
+          blurredOk = true;
+        } catch (blurErr) {
+          console.warn('Browser blur failed, falling back to direct remux:', blurErr);
+          try { await ff.deleteFile(outName); } catch (e) {}
+        }
+      }
+
+      if (!blurredOk) {
+        if (blurBand && blurBand !== 'off') {
+          onStatus('Browser blur exceeded memory for this file; combining audio cleanly without blur...');
+        }
+        await ff.exec([
+          '-i', '/in/' + file.name,
+          '-i', 'dubbed_in.m4a',
+          '-map', '0:v:0',
+          '-map', '1:a:0',
+          '-c', 'copy',
+          '-movflags', '+faststart',
+          '-shortest',
+          outName
+        ]);
+      }
+
+      const mp4Bytes = await ff.readFile(outName);
+      try { await ff.deleteFile('dubbed_in.m4a'); } catch (e) {}
+      try { await ff.deleteFile(outName); } catch (e) {}
+
+      return new Blob([mp4Bytes.buffer], { type: 'video/mp4' });
+    }
 
     function setGender(g) {
       voiceGender = g;
+      document.getElementById('genderAutoBtn').classList.toggle('active', g === 'auto');
       document.getElementById('genderMaleBtn').classList.toggle('active', g === 'male');
       document.getElementById('genderFemaleBtn').classList.toggle('active', g === 'female');
     }
@@ -205,6 +412,98 @@
       bgMode = m;
       document.getElementById('bgKeepBtn').classList.toggle('active', m === 'keep');
       document.getElementById('bgRemoveBtn').classList.toggle('active', m === 'remove');
+    }
+
+    function setCaptionBlur(band) {
+      captionBlurBand = band;
+      document.getElementById('blurOffBtn').classList.toggle('active', band === 'off');
+      document.getElementById('blurBottomBtn').classList.toggle('active', band === 'bottom');
+      document.getElementById('blurWideBtn').classList.toggle('active', band === 'wide');
+      document.getElementById('blurTopBtn').classList.toggle('active', band === 'top');
+      document.getElementById('blurHint').classList.toggle('hidden', band === 'off');
+    }
+
+    function selectTitleOption(opt) {
+      const inp = document.getElementById('ytTitleInput');
+      inp.value = opt.title || '';
+      document.getElementById('ytTitleMeta').innerText = `(${opt.chars || inp.value.length} chars • score ${opt.score ?? '-'}/100)`;
+      document.querySelectorAll('.yt-title-pill').forEach((el) => {
+        el.classList.toggle('active', el.dataset.title === opt.title);
+      });
+    }
+
+    function renderYtPkg(pkg) {
+      const box = document.getElementById('ytPkgBox');
+      if (!pkg) {
+        box.classList.add('hidden');
+        return;
+      }
+      box.classList.remove('hidden');
+      const pills = document.getElementById('ytTitlePills');
+      pills.innerHTML = '';
+      const opts = pkg.title_options || [];
+      opts.forEach((opt, idx) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'yt-title-pill btn-choice px-2.5 py-1 rounded-lg text-[11px] text-left' + (idx === 0 ? ' active' : '');
+        b.dataset.title = opt.title;
+        b.innerText = `#${idx + 1} (${opt.score}/100 · ${opt.chars}c): ${opt.title}`;
+        b.onclick = () => selectTitleOption(opt);
+        pills.appendChild(b);
+      });
+      if (opts.length > 0) {
+        selectTitleOption(opts[0]);
+      } else {
+        document.getElementById('ytTitleInput').value = pkg.title || '';
+        document.getElementById('ytTitleMeta').innerText = `(${(pkg.title || '').length} chars)`;
+      }
+      document.getElementById('ytThumbInput').value = pkg.thumb_text || '';
+      document.getElementById('ytDescInput').value = pkg.description || '';
+      const tags = pkg.tags || [];
+      document.getElementById('ytTagsInput').value = tags.join(', ');
+      document.getElementById('ytTagsCount').innerText = `(${tags.length}/15)`;
+    }
+
+    async function copyField(id, btn) {
+      const val = document.getElementById(id).value;
+      try {
+        await navigator.clipboard.writeText(val);
+        const orig = btn.innerText;
+        btn.innerText = 'Copied ✓';
+        setTimeout(() => { btn.innerText = orig; }, 1200);
+      } catch (e) {}
+    }
+
+    async function copyAllYtPkg(btn) {
+      const t = document.getElementById('ytTitleInput').value;
+      const th = document.getElementById('ytThumbInput').value;
+      const d = document.getElementById('ytDescInput').value;
+      const tg = document.getElementById('ytTagsInput').value;
+      const full = `TITLE:\n${t}\n\nTHUMBNAIL TEXT:\n${th}\n\nDESCRIPTION:\n${d}\n\nTAGS:\n${tg}`;
+      try {
+        await navigator.clipboard.writeText(full);
+        const orig = btn.innerHTML;
+        btn.innerHTML = '<i class="fas fa-check mr-1"></i> Copied All';
+        setTimeout(() => { btn.innerHTML = orig; }, 1500);
+      } catch (e) {}
+    }
+
+    async function regenerateYtPkg() {
+      if (!currentJobId) return;
+      const btn = document.getElementById('ytRegenBtn');
+      btn.disabled = true;
+      btn.innerHTML = '<i class="fas fa-spinner fa-spin mr-1"></i> Generating...';
+      try {
+        const res = await fetch(`/api/dub/jobs/${currentJobId}/youtube`, { method: 'POST' });
+        const pkg = await res.json();
+        if (!res.ok) throw new Error(pkg.detail || 'Could not regenerate');
+        renderYtPkg(pkg);
+      } catch (err) {
+        alert(err.message || 'Failed to regenerate');
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = '<i class="fas fa-rotate mr-1"></i> Regenerate';
+      }
     }
 
     function toggleKeysDrawer() {
@@ -255,47 +554,141 @@
         return alert(data.detail || 'File not found');
       }
       uploadedId = data.upload_id;
+      uploadedAudioOnly = false;
+      selectedSourceFile = null;
       document.getElementById('uploadText').innerText = `Ready (Instant): ${data.filename} (${data.duration}s • ${data.size_mb} MB)`;
       document.getElementById('uploadInfo').innerText = 'Instant ✓';
     }
 
-    function uploadSelectedVideo(input) {
+    async function uploadSelectedVideo(input) {
       const file = input.files[0];
       if (!file) return;
       const wrap = document.getElementById('uploadProgWrap');
       const bar = document.getElementById('uploadProgBar');
+      const txtEl = document.getElementById('uploadText');
+      const infoEl = document.getElementById('uploadInfo');
       wrap.classList.remove('hidden');
       bar.style.width = '2%';
+      infoEl.innerText = 'Preparing...';
+      selectedSourceFile = file;
+      uploadedAudioOnly = false;
 
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', '/api/dub/upload', true);
-      xhr.setRequestHeader('X-Filename', file.name);
-      xhr.upload.onprogress = (e) => {
-        if (e.lengthComputable) {
-          const pct = Math.round((e.loaded / e.total) * 100);
-          const loadedMb = (e.loaded / (1024 * 1024)).toFixed(1);
-          const totalMb = (e.total / (1024 * 1024)).toFixed(1);
-          bar.style.width = `${pct}%`;
-          document.getElementById('uploadText').innerText = `Uploading ${file.name}... ${pct}% (${loadedMb} / ${totalMb} MB)`;
-        }
-      };
-      xhr.onload = () => {
-        wrap.classList.add('hidden');
+      let uploadBlob = file;
+      const useFastAudio = document.getElementById('fastAudioToggle')?.checked && file.size > 15 * 1024 * 1024;
+      if (useFastAudio) {
         try {
-          const data = JSON.parse(xhr.responseText);
-          if (xhr.status >= 200 && xhr.status < 300) {
-            uploadedId = data.upload_id;
-            document.getElementById('uploadText').innerText = `Ready: ${data.filename} (${data.duration}s • ${data.size_mb} MB)`;
-            document.getElementById('uploadInfo').innerText = 'Uploaded ✓';
-          } else {
-            alert(data.detail || 'Upload failed');
-          }
+          uploadBlob = await extractAudioLocally(file, (msg) => { txtEl.innerText = msg; });
+          uploadedAudioOnly = true;
+          const origMb = (file.size / (1024 * 1024)).toFixed(1);
+          const audMb = (uploadBlob.size / (1024 * 1024)).toFixed(1);
+          infoEl.innerText = `Audio ${audMb} MB (was ${origMb} MB)`;
         } catch (err) {
-          alert('Upload failed');
+          console.warn('Fast audio extraction fallback to full upload:', err);
+          uploadBlob = file;
+          uploadedAudioOnly = false;
+          infoEl.innerText = 'Uploading video...';
         }
+      } else {
+        infoEl.innerText = 'Uploading...';
+      }
+
+      const totalSize = uploadBlob.size;
+      const chunkLoadedMap = new Map();
+      const updateProgress = () => {
+        let sum = 0;
+        for (const v of chunkLoadedMap.values()) sum += v;
+        const clamped = Math.min(totalSize, sum);
+        const pct = Math.round((clamped / totalSize) * 100);
+        const loadedMb = (clamped / (1024 * 1024)).toFixed(1);
+        const totalMb = (totalSize / (1024 * 1024)).toFixed(1);
+        bar.style.width = `${pct}%`;
+        const label = uploadedAudioOnly ? 'Uploading audio' : `Uploading ${uploadBlob.name}`;
+        txtEl.innerText = `${label}... ${pct}% (${loadedMb} / ${totalMb} MB)`;
       };
-      xhr.onerror = () => { wrap.classList.add('hidden'); alert('Upload error'); };
-      xhr.send(file);
+
+      const sendChunk = (uploadId, offset, blob) => new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/dub/upload/chunk', true);
+        xhr.setRequestHeader('X-Upload-Id', uploadId);
+        xhr.setRequestHeader('X-Chunk-Offset', String(offset));
+        xhr.upload.onprogress = (e) => {
+          if (e.lengthComputable) {
+            chunkLoadedMap.set(offset, e.loaded);
+            updateProgress();
+          }
+        };
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            chunkLoadedMap.set(offset, blob.size);
+            updateProgress();
+            resolve();
+          } else {
+            reject(new Error(`Chunk failed (HTTP ${xhr.status}): ${xhr.responseText.slice(0, 120)}`));
+          }
+        };
+        xhr.onerror = () => reject(new Error('Network error while uploading chunk'));
+        xhr.ontimeout = () => reject(new Error('Chunk upload timed out'));
+        xhr.timeout = 180000;
+        xhr.send(blob);
+      });
+
+      try {
+        const initRes = await fetch('/api/dub/upload/init', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ filename: uploadBlob.name, size_bytes: totalSize })
+        });
+        const initData = await initRes.json();
+        if (!initRes.ok) throw new Error(initData.detail || 'Could not start upload');
+
+        const uploadId = initData.upload_id;
+        const chunkSize = initData.chunk_size || (4 * 1024 * 1024);
+        const offsets = [];
+        for (let off = 0; off < totalSize; off += chunkSize) offsets.push(off);
+
+        let nextIdx = 0;
+        const workers = Array.from({ length: Math.min(3, offsets.length) }, async () => {
+          while (nextIdx < offsets.length) {
+            const off = offsets[nextIdx++];
+            const slice = uploadBlob.slice(off, Math.min(totalSize, off + chunkSize));
+            let lastErr = null;
+            for (let attempt = 0; attempt < 3; attempt++) {
+              try {
+                await sendChunk(uploadId, off, slice);
+                lastErr = null;
+                break;
+              } catch (err) {
+                lastErr = err;
+                await new Promise(r => setTimeout(r, 1200 * (attempt + 1)));
+              }
+            }
+            if (lastErr) throw lastErr;
+          }
+        });
+        await Promise.all(workers);
+
+        txtEl.innerText = `Finalizing ${uploadBlob.name}...`;
+        const finRes = await fetch('/api/dub/upload/finish', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ upload_id: uploadId })
+        });
+        const data = await finRes.json();
+        if (!finRes.ok) throw new Error(data.detail || 'Upload finish failed');
+
+        uploadedId = data.upload_id;
+        const origMb = (file.size / (1024 * 1024)).toFixed(1);
+        txtEl.innerText = uploadedAudioOnly
+          ? `Ready (Fast Audio): ${file.name} (${data.duration}s • sent ${data.size_mb} MB instead of ${origMb} MB)`
+          : `Ready: ${data.filename} (${data.duration}s • ${data.size_mb} MB)`;
+        infoEl.innerText = uploadedAudioOnly ? 'Fast Upload ✓' : 'Uploaded ✓';
+      } catch (err) {
+        txtEl.innerText = 'Click to choose a video file';
+        infoEl.innerText = 'MP4, MOV, MKV, WEBM';
+        alert(err.message || 'Upload failed');
+      } finally {
+        wrap.classList.add('hidden');
+      }
     }
 
     function updateStagePills(stage, isDone) {
@@ -323,7 +716,10 @@
           target_lang: document.getElementById('targetLang').value,
           voice_gender: voiceGender,
           voice_engine: document.getElementById('voiceEngine').value,
-          bg_mode: bgMode
+          bg_mode: bgMode,
+          audio_only: uploadedAudioOnly,
+          caption_blur: captionBlurBand !== 'off',
+          caption_blur_band: captionBlurBand === 'off' ? 'bottom' : captionBlurBand
         })
       });
       const data = await res.json();
@@ -332,6 +728,7 @@
         document.getElementById('startDubLabel').innerText = 'Convert Video Language';
         return alert(data.detail || 'Failed to start dubbing');
       }
+      currentJobId = data.job_id;
 
       if (pollTimer) clearInterval(pollTimer);
       pollTimer = setInterval(async () => {
@@ -345,12 +742,48 @@
 
         if (job.status === 'done') {
           clearInterval(pollTimer);
-          btn.disabled = false;
-          document.getElementById('startDubLabel').innerText = 'Convert Video Language';
-          document.getElementById('resultCard').classList.remove('hidden');
-          document.getElementById('resultVideo').src = job.download_url;
-          document.getElementById('downloadLink').href = `${job.download_url}?download=1`;
-          document.getElementById('resultSize').innerText = `${job.size_mb || ''} MB`;
+          const audioBtn = document.getElementById('downloadAudioLink');
+          audioBtn.classList.add('hidden');
+          document.getElementById('downloadLink').innerHTML = '<i class="fas fa-download mr-1.5"></i> Download Dubbed MP4';
+          renderYtPkg(job.packaging || null);
+          try {
+            if (job.audio_only && selectedSourceFile) {
+              const mp4Blob = await muxDubbedAudioLocally(
+                selectedSourceFile,
+                `${job.download_url}?download=1`,
+                (m) => { document.getElementById('progressMsg').innerText = m; },
+                captionBlurBand
+              );
+              if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
+              lastBlobUrl = URL.createObjectURL(mp4Blob);
+              const outMb = (mp4Blob.size / (1024 * 1024)).toFixed(2);
+              const outName = 'dubbed_' + selectedSourceFile.name.replace(/\.[^.]+$/, '') + '.mp4';
+              document.getElementById('resultVideo').src = lastBlobUrl;
+              document.getElementById('downloadLink').href = lastBlobUrl;
+              document.getElementById('downloadLink').download = outName;
+              document.getElementById('resultSize').innerText = `${outMb} MB`;
+              audioBtn.href = `${job.download_url}?download=1`;
+              audioBtn.classList.remove('hidden');
+              document.getElementById('progressMsg').innerText = `Dubbed video ready! (${outMb} MB) · 100%`;
+            } else {
+              document.getElementById('resultVideo').src = job.download_url;
+              document.getElementById('downloadLink').href = `${job.download_url}?download=1`;
+              document.getElementById('downloadLink').removeAttribute('download');
+              document.getElementById('resultSize').innerText = `${job.size_mb || ''} MB`;
+            }
+            document.getElementById('resultCard').classList.remove('hidden');
+          } catch (muxErr) {
+            console.error('Local mux fallback:', muxErr);
+            document.getElementById('resultVideo').src = job.download_url;
+            document.getElementById('downloadLink').href = `${job.download_url}?download=1`;
+            document.getElementById('downloadLink').innerHTML = '<i class="fas fa-download mr-1.5"></i> Download Dubbed Audio (.m4a)';
+            document.getElementById('resultSize').innerText = `${job.size_mb || ''} MB`;
+            document.getElementById('resultCard').classList.remove('hidden');
+            alert('Dubbed audio is ready! Browser muxing ran out of memory for this file size, so you can download the dubbed audio track directly.');
+          } finally {
+            btn.disabled = false;
+            document.getElementById('startDubLabel').innerText = 'Convert Video Language';
+          }
         } else if (job.status === 'error') {
           clearInterval(pollTimer);
           btn.disabled = false;

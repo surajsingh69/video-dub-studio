@@ -1,0 +1,4 @@
+# Optional: Paste one Google Gemini API key per line and rename this file to gemini_keys.txt
+# Get free keys from: https://aistudio.google.com/apikey
+# Leave empty or skip if you only want unlimited free Edge Neural voices + Google Translate fallback.
+# AIzaSyYourKeyHere
