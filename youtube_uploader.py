@@ -12,6 +12,10 @@ YT_SCOPES = [
     "https://www.googleapis.com/auth/youtube.readonly",
 ]
 
+# Track PKCE code_verifier across authorization_url -> oauth2callback
+_PENDING_OAUTH: Dict[str, dict] = {}
+_LAST_VERIFIER: Dict[str, str] = {}
+
 
 def load_yt_config() -> dict:
     if CREDS_FILE.exists():
@@ -52,11 +56,16 @@ def build_yt_auth_url(redirect_uri: str) -> str:
         raise RuntimeError("Save Google Client ID and Client Secret first.")
 
     flow = Flow.from_client_config(_client_config(cfg, redirect_uri), scopes=YT_SCOPES, redirect_uri=redirect_uri)
-    auth_url, _ = flow.authorization_url(access_type="offline", include_granted_scopes="true", prompt="consent")
+    auth_url, state = flow.authorization_url(access_type="offline", include_granted_scopes="true", prompt="consent")
+    verifier = getattr(flow, "code_verifier", None) or ""
+    if state:
+        _PENDING_OAUTH[state] = {"code_verifier": verifier, "redirect_uri": redirect_uri}
+    _LAST_VERIFIER["code_verifier"] = verifier
+    _LAST_VERIFIER["redirect_uri"] = redirect_uri
     return auth_url
 
 
-def finish_yt_oauth(code: str, redirect_uri: str) -> dict:
+def finish_yt_oauth(code: str, redirect_uri: str, state: str = "") -> dict:
     from google_auth_oauthlib.flow import Flow
     from googleapiclient.discovery import build
 
@@ -64,8 +73,20 @@ def finish_yt_oauth(code: str, redirect_uri: str) -> dict:
     if not cfg.get("client_id") or not cfg.get("client_secret"):
         raise RuntimeError("Google Client ID / Secret missing.")
 
-    flow = Flow.from_client_config(_client_config(cfg, redirect_uri), scopes=YT_SCOPES, redirect_uri=redirect_uri)
-    flow.fetch_token(code=code)
+    pending = _PENDING_OAUTH.pop(state, None) if state else None
+    if not pending:
+        pending = dict(_LAST_VERIFIER)
+    verifier = pending.get("code_verifier") or None
+    effective_redirect = pending.get("redirect_uri") or redirect_uri
+
+    flow = Flow.from_client_config(
+        _client_config(cfg, effective_redirect),
+        scopes=YT_SCOPES,
+        redirect_uri=effective_redirect,
+        code_verifier=verifier,
+        autogenerate_code_verifier=False,
+    )
+    flow.fetch_token(code=code, code_verifier=verifier)
     creds = flow.credentials
 
     channel_title = "YouTube Channel"

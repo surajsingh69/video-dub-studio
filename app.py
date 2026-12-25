@@ -1255,14 +1255,14 @@ async def youtube_auth_url(request: Request):
 
 
 @app.get("/api/youtube/oauth2callback", name="youtube_oauth_callback", response_class=HTMLResponse)
-async def youtube_oauth_callback(request: Request, code: str = "", error: str = ""):
+async def youtube_oauth_callback(request: Request, code: str = "", state: str = "", error: str = ""):
     if error or not code:
         return HTMLResponse(
             f"<h3>YouTube connection cancelled</h3><p>{error or 'Missing auth code'}</p><script>window.close();</script>",
             status_code=400,
         )
     try:
-        res = youtube_uploader.finish_yt_oauth(code, _public_callback_url(request))
+        res = youtube_uploader.finish_yt_oauth(code, _public_callback_url(request), state=state)
         ch = res.get("channel_title", "Connected")
         return HTMLResponse(
             f"<html><body style='font-family:sans-serif;padding:24px;'>"
