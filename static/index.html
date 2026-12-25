@@ -144,6 +144,10 @@
             <option value="gemini">Gemini AI (Best • Auto-Fallback ∞)</option>
           </select>
         </div>
+        <label class="flex items-center gap-2 text-[11px] font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 cursor-pointer select-none">
+          <input id="expressiveDubToggle" type="checkbox" checked class="accent-amber-600 rounded" />
+          <span><i class="fas fa-masks-theater text-amber-600 mr-1"></i><strong>Voice Artist Mode</strong> — matches speaker frequency (pitch), emotion &amp; energy</span>
+        </label>
       </div>
     </section>
 
@@ -1380,7 +1384,8 @@
           caption_blur_band: captionBlurBand === 'off' ? 'bottom' : captionBlurBand,
           bgm_preset: bgmSel === 'custom' ? 'none' : bgmSel,
           bgm_volume: bgmVol,
-          bgm_upload_id: bgmSel === 'custom' ? bgmUploadId : ''
+          bgm_upload_id: bgmSel === 'custom' ? bgmUploadId : '',
+          expressive_dub: !!document.getElementById('expressiveDubToggle')?.checked
         })
       });
       const data = await res.json();

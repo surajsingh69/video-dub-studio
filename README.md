@@ -16,6 +16,7 @@ Dub any video into **14 languages** (Hindi, English, Urdu, Tamil, Telugu, Bengal
 
 ## Key Features
 
+- **Voice Artist Mode (Emotion, Energy & Frequency Matching)**: Analyzes each speaker's fundamental frequency (`F0` pitch via YIN), loudness (`rel_db`), and cadence (`words/sec`), pairs it with AI dubbing-director emotion tagging (`whisper`, `tense`, `sad`, `excited`, `angry`, `dramatic`, `hopeful`), and adapts pitch, pacing, and studio vocal EQ/compression so dubbed characters sound like expressive voice actors matching the original speaker.
 - **Auto Male & Female Voice Matching (`Auto (Match)`)**: Detects each speaker's pitch per segment using YIN fundamental-frequency estimation (`app.py`) and matches male/female voices automatically, or lets you force `Male` / `Female`.
 - **Unlimited Free TTS + Optional Gemini AI**: Uses Microsoft Edge Neural voices (`edge-tts`) with Google Translate TTS fallback (zero API limits), or optional Gemini TTS (`gemini-2.5-flash-preview-tts`).
 - **Fast Audio-Only Upload & Local Remux**: For videos over 15 MB, extracts only the audio track locally in the browser using `ffmpeg.wasm`, uploads in 3× parallel 4 MB chunks, and remuxes the dubbed audio back onto your original video locally (up to ~25× smaller transfer).

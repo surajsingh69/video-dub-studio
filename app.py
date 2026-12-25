@@ -189,6 +189,7 @@ class StartDubRequest(BaseModel):
     bgm_preset: str = "none"
     bgm_volume: float = 0.22
     bgm_upload_id: str = ""
+    expressive_dub: bool = True  # Voice-artist emotion & speaker frequency matching
 
 
 def _caption_blur_filter(band: str) -> str:
@@ -271,8 +272,36 @@ def _needs_retranslation(orig: str, translated: str, target_lang: str) -> bool:
     return False
 
 
+_VALID_EMOTIONS = {"neutral", "dramatic", "excited", "tense", "angry", "sad", "whisper", "hopeful"}
+
+
+def _infer_line_emotion(orig: str, tr: str, seg: Optional[dict] = None) -> str:
+    """Combine text punctuation/keywords with acoustic intensity & pitch spread to infer emotion."""
+    t = (orig or "").lower()
+    tr_s = (tr or "").strip()
+    rel_db = float((seg or {}).get("rel_db", 0.0) or 0.0)
+    f0_spread = float((seg or {}).get("f0_spread", 18.0) or 18.0)
+    pace = float((seg or {}).get("pace_wps", 2.5) or 2.5)
+
+    if rel_db <= -4.5:
+        return "whisper"
+    if any(w in t for w in ("scream", "kill", "die", "bastard", "shut up", "damn", "hate", "never!", "get out")) or (
+        (t.endswith("!") or tr_s.endswith("!")) and rel_db >= 2.0
+    ):
+        return "angry"
+    if t.endswith("!") or tr_s.endswith("!") or f0_spread >= 32.0 or rel_db >= 2.8:
+        return "excited"
+    if any(w in t for w in ("sorry", "cry", "tears", "alone", "lost", "missed", "forgive", "dead", "pain")):
+        return "sad"
+    if "?" in t or "?" in tr_s or any(w in t for w in ("careful", "shadow", "dark", "quiet", "danger", "suddenly", "system", "warning")):
+        return "tense"
+    if "..." in orig or pace <= 1.7:
+        return "dramatic"
+    return "neutral"
+
+
 def translate_segments_batch(segments: List[dict], target_lang: str, keys: List[str]) -> List[str]:
-    """Translate timed speech segments with context preservation and automatic verification retry."""
+    """Translate timed speech segments with acting emotion & dubbing-script rhythm, plus verification retry."""
     lang_name = LANG_CONFIG.get(target_lang, {}).get("name", "Hindi")
     texts = [s["text"].strip() for s in segments]
     if not texts:
@@ -296,28 +325,33 @@ def translate_segments_batch(segments: List[dict], target_lang: str, keys: List[
                 time.sleep(0.35 * (attempt + 1))
         return t
 
-    def _google_translate_chunk(chunk: List[str]) -> List[str]:
+    def _google_translate_chunk(chunk_items: List[tuple]) -> tuple:
+        chunk_texts = [t for _, t in chunk_items]
         with ThreadPoolExecutor(max_workers=5) as gpool:
-            return list(gpool.map(_google_translate_one, chunk))
+            trs = list(gpool.map(_google_translate_one, chunk_texts))
+        emos = [_infer_line_emotion(t, tr, segments[orig_i]) for (orig_i, t), tr in zip(chunk_items, trs)]
+        return trs, emos
 
     batch_size = 20
-    chunks = [texts[i : i + batch_size] for i in range(0, len(texts), batch_size)]
+    indexed_texts = list(enumerate(texts))
+    chunks = [indexed_texts[i : i + batch_size] for i in range(0, len(indexed_texts), batch_size)]
     dead_keys: set = set()
 
-    def _translate_one_batch(batch_idx: int, chunk: List[str]) -> List[str]:
+    def _translate_one_batch(batch_idx: int, chunk_items: List[tuple]) -> tuple:
         if keys:
-            indexed = {str(i): txt for i, txt in enumerate(chunk)}
+            indexed = {str(i): txt for i, (_, txt) in enumerate(chunk_items)}
             prompt = (
-                f"You are an expert dubbing translator for storytelling and manhwa narration videos. "
-                f"Translate EVERY numbered line clearly, accurately, and naturally into spoken {lang_name}. "
-                f"Use neighboring lines for story context, fix obvious speech-recognition typos if clear, "
-                f"and NEVER leave English phrases untranslated except proper character names or established RPG ranks (like S-Rank). "
-                f"Return ONLY a JSON object mapping each string index \"0\"..\"{len(chunk) - 1}\" to its translated string:\n"
+                f"You are an expert voice-acting & dubbing director for storytelling and manhwa videos. "
+                f"For EVERY numbered line:\n"
+                f"1. Translate naturally into spoken, emotional {lang_name} that feels vivid when acted aloud (like a real dubbing artist, NOT stiff textbook translation), matching approximate speaking duration and keeping expressive punctuation (! ? ... ,).\n"
+                f"2. Fix obvious speech-recognition typos if clear from context, and NEVER leave English lines untranslated except character names or RPG ranks (like S-Rank).\n"
+                f"3. Tag each line's acting delivery 'emotion' as ONE of: neutral, dramatic, excited, tense, angry, sad, whisper, hopeful.\n"
+                f"Return ONLY a JSON object mapping \"0\"..\"{len(chunk_items) - 1}\" to {{\"text\": \"...\", \"emotion\": \"...\"}}:\n"
                 + json.dumps(indexed, ensure_ascii=False)
             )
             body = {
                 "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
+                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.25},
             }
             n_keys = len(keys)
             for offset in range(n_keys):
@@ -343,11 +377,29 @@ def translate_segments_batch(segments: List[dict], target_lang: str, keys: List[
                             raw_txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_txt, flags=re.DOTALL).strip()
                         parsed = json.loads(raw_txt)
                         if isinstance(parsed, dict):
-                            out = [str(parsed.get(str(i), "")).strip() for i in range(len(chunk))]
-                            if all(out):
-                                return out
-                        elif isinstance(parsed, list) and len(parsed) == len(chunk):
-                            return [str(x).strip() or orig for x, orig in zip(parsed, chunk)]
+                            out_trs, out_emos = [], []
+                            valid = True
+                            for i, (orig_i, orig_t) in enumerate(chunk_items):
+                                item = parsed.get(str(i))
+                                if isinstance(item, dict):
+                                    tval = str(item.get("text") or "").strip()
+                                    eval_s = str(item.get("emotion") or "").strip().lower()
+                                else:
+                                    tval = str(item or "").strip()
+                                    eval_s = ""
+                                if not tval:
+                                    valid = False
+                                    break
+                                if eval_s not in _VALID_EMOTIONS:
+                                    eval_s = _infer_line_emotion(orig_t, tval, segments[orig_i])
+                                out_trs.append(tval)
+                                out_emos.append(eval_s)
+                            if valid:
+                                return out_trs, out_emos
+                        elif isinstance(parsed, list) and len(parsed) == len(chunk_items):
+                            out_trs = [str(x.get("text") if isinstance(x, dict) else x).strip() or orig for x, (_, orig) in zip(parsed, chunk_items)]
+                            out_emos = [_infer_line_emotion(orig, tr, segments[orig_i]) for (orig_i, orig), tr in zip(chunk_items, out_trs)]
+                            return out_trs, out_emos
                     except urllib.error.HTTPError as he:
                         if he.code in (401, 403):
                             dead_keys.add(key)
@@ -357,21 +409,23 @@ def translate_segments_batch(segments: List[dict], target_lang: str, keys: List[
                         continue
                     except Exception:
                         continue
-        return _google_translate_chunk(chunk)
+        return _google_translate_chunk(chunk_items)
 
     if len(chunks) == 1:
-        results = _translate_one_batch(0, chunks[0])
+        results, emotions = _translate_one_batch(0, chunks[0])
     else:
-        batch_results: Dict[int, List[str]] = {}
+        batch_results: Dict[int, tuple] = {}
         with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
             futs = {pool.submit(_translate_one_batch, i, ch): i for i, ch in enumerate(chunks)}
             for fut in as_completed(futs):
                 b_idx = futs[fut]
                 batch_results[b_idx] = fut.result()
 
-        results = []
+        results, emotions = [], []
         for i in range(len(chunks)):
-            results.extend(batch_results[i])
+            trs_i, emos_i = batch_results[i]
+            results.extend(trs_i)
+            emotions.extend(emos_i)
 
     # Verify every line was genuinely translated; retry any missed/untranslated lines
     missed_indices = [
@@ -379,13 +433,25 @@ def translate_segments_batch(segments: List[dict], target_lang: str, keys: List[
         if _needs_retranslation(orig, tr, target_lang)
     ]
     if missed_indices:
-        missed_chunk = [texts[idx] for idx in missed_indices]
-        retried = _translate_one_batch(99, missed_chunk)
-        for idx, cand in zip(missed_indices, retried):
+        missed_items = [(idx, texts[idx]) for idx in missed_indices]
+        retried_trs, retried_emos = _translate_one_batch(99, missed_items)
+        for idx, cand, cemo in zip(missed_indices, retried_trs, retried_emos):
             if not _needs_retranslation(texts[idx], cand, target_lang):
                 results[idx] = cand
+                emotions[idx] = cemo
             else:
-                results[idx] = _google_translate_one(texts[idx], sl="en")
+                gtr = _google_translate_one(texts[idx], sl="en")
+                results[idx] = gtr
+                emotions[idx] = _infer_line_emotion(texts[idx], gtr, segments[idx])
+
+    for seg, emo in zip(segments, emotions):
+        # Keep acoustic whisper if speaker is genuinely much quieter than normal
+        if seg.get("acoustic_emotion") == "whisper":
+            seg["emotion"] = "whisper"
+        elif emo == "neutral" and seg.get("acoustic_emotion") in _VALID_EMOTIONS:
+            seg["emotion"] = seg["acoustic_emotion"]
+        else:
+            seg["emotion"] = emo
 
     return results
 
@@ -397,15 +463,88 @@ def _trim_silence_af() -> str:
     )
 
 
-def tts_gemini_segment(text: str, target_lang: str, gender: str, keys: List[str], key_idx_ref: List[int], out_wav: Path) -> bool:
+_EMOTION_DELIVERY = {
+    "neutral":  {"pitch_hz": 0,  "rate_pct": 2,   "gain_db": 0.0,  "dir": "natural, clear storyteller"},
+    "dramatic": {"pitch_hz": -3, "rate_pct": -5,  "gain_db": 0.8,  "dir": "deep, cinematic, dramatic gravitas with weighted pauses"},
+    "excited":  {"pitch_hz": 8,  "rate_pct": 9,   "gain_db": 1.6,  "dir": "high-energy, amazed, bright excitement"},
+    "tense":    {"pitch_hz": -4, "rate_pct": 3,   "gain_db": 0.4,  "dir": "urgent, suspenseful, gripped tension"},
+    "angry":    {"pitch_hz": -3, "rate_pct": 7,   "gain_db": 2.0,  "dir": "intense, fierce, forceful anger and determination"},
+    "sad":      {"pitch_hz": -7, "rate_pct": -8,  "gain_db": -1.8, "dir": "soft, heartbroken, aching sorrow"},
+    "whisper":  {"pitch_hz": -4, "rate_pct": -10, "gain_db": -4.2, "dir": "quiet, hushed, breathy secretive whisper"},
+    "hopeful":  {"pitch_hz": 4,  "rate_pct": 0,   "gain_db": 0.5,  "dir": "warm, inspiring, heartfelt hope"},
+}
+
+
+def _voice_artist_af(seg: Optional[dict], base_sr: int = 48000, shift_pitch: bool = False, expressive: bool = True) -> str:
+    """Build studio voice-artist EQ, compression, energy & frequency-matching FFmpeg filter."""
+    trim = _trim_silence_af()
+    if not expressive or not seg:
+        return trim
+    emo = seg.get("emotion", "neutral")
+    spec = _EMOTION_DELIVERY.get(emo, _EMOTION_DELIVERY["neutral"])
+    rel_db = float(seg.get("rel_db", 0.0) or 0.0)
+    # Combine original speaker intensity with emotion intensity, softly clamped so dialogue always stays clear
+    gain_db = max(-5.0, min(3.2, rel_db * 0.50 + spec["gain_db"]))
+
+    chain = [trim]
+    if shift_pitch:
+        gender = seg.get("gender", "male")
+        base_f0 = 212.0 if gender == "female" else 124.0
+        f0 = float(seg.get("f0_hz") or base_f0)
+        ratio = max(0.91, min(1.10, f0 / base_f0))
+        if abs(ratio - 1.0) >= 0.03:
+            target_rate = int(round(base_sr * ratio))
+            chain.append(f"asetrate={target_rate},aresample=48000,atempo={1.0 / ratio:.4f}")
+
+    if emo == "whisper":
+        chain.append("highpass=f=170,equalizer=f=4200:t=q:w=1.0:g=2.5")
+    else:
+        chain.append("highpass=f=85,equalizer=f=180:t=q:w=1.2:g=1.4,equalizer=f=3200:t=q:w=1.0:g=1.8")
+
+    chain.append("acompressor=threshold=-20dB:ratio=2.6:attack=8:release=110:makeup=1.5")
+    if abs(gain_db) >= 0.3:
+        chain.append(f"volume={gain_db:.2f}dB")
+    return ",".join(chain)
+
+
+def tts_gemini_segment(
+    text: str,
+    target_lang: str,
+    gender: str,
+    keys: List[str],
+    key_idx_ref: List[int],
+    out_wav: Path,
+    seg: Optional[dict] = None,
+    expressive: bool = True,
+) -> bool:
     if not keys:
         return False
-    voice_name = "Kore" if gender == "female" else "Charon"
+    emo = (seg or {}).get("emotion", "neutral")
+    if gender == "female":
+        voice_name = "Aoede" if emo in ("sad", "hopeful", "dramatic") else ("Leda" if emo == "whisper" else "Kore")
+    else:
+        voice_name = "Fenrir" if emo in ("angry", "excited", "tense") else ("Charon" if emo in ("dramatic", "sad", "whisper") else "Puck")
+
     lang_name = LANG_CONFIG.get(target_lang, {}).get("name", "Hindi")
-    prompt = (
-        f"Read the line aloud in {lang_name} as a natural, clear video narrator. "
-        f"Keep a steady, expressive pace:\n{text}"
-    )
+    if expressive and seg:
+        spec = _EMOTION_DELIVERY.get(emo, _EMOTION_DELIVERY["neutral"])
+        f0 = float(seg.get("f0_hz") or (210.0 if gender == "female" else 125.0))
+        reg = (
+            "deep resonant baritone" if gender == "male" and f0 < 112
+            else ("bright expressive male" if gender == "male" and f0 > 142
+            else ("rich warm female alto" if gender == "female" and f0 < 195
+            else ("bright clear female" if gender == "female" and f0 > 225 else "natural balanced")))
+        )
+        prompt = (
+            f"Perform this line in {lang_name} as an elite professional voice-acting dubbing artist.\n"
+            f"Acting mood: {spec['dir']}.\n"
+            f"Vocal pitch register: {reg}.\n"
+            f"Match genuine human emotion, natural breaths, and dramatic timing — never read flatly.\n"
+            f"Line: {text}"
+        )
+    else:
+        prompt = f"Read the line aloud in {lang_name} as a natural, clear video narrator:\n{text}"
+
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -414,6 +553,7 @@ def tts_gemini_segment(text: str, target_lang: str, gender: str, keys: List[str]
         },
     }
 
+    af_chain = _voice_artist_af(seg, base_sr=24000, shift_pitch=expressive, expressive=expressive)
     for offset in range(len(keys)):
         k = keys[(key_idx_ref[0] + offset) % len(keys)]
         for model in ("gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts"):
@@ -436,7 +576,7 @@ def tts_gemini_segment(text: str, target_lang: str, gender: str, keys: List[str]
                         [
                             "ffmpeg", "-y", "-v", "error",
                             "-f", "s16le", "-ar", "24000", "-ac", "1", "-i", "pipe:0",
-                            "-af", _trim_silence_af(),
+                            "-af", af_chain,
                             "-ar", "48000", "-ac", "2",
                             str(out_wav),
                         ],
@@ -464,28 +604,55 @@ def tts_google_fallback(text: str, target_lang: str, out_mp3: Path):
                 f.write(resp.read())
 
 
-def tts_edge_segment(text: str, target_lang: str, gender: str, out_wav: Path):
+def tts_edge_segment(
+    text: str,
+    target_lang: str,
+    gender: str,
+    out_wav: Path,
+    seg: Optional[dict] = None,
+    expressive: bool = True,
+):
     import edge_tts
 
     cfg = LANG_CONFIG.get(target_lang, LANG_CONFIG["en"])
     voice = cfg["female"] if gender == "female" else cfg["male"]
     tmp_mp3 = out_wav.with_suffix(".mp3")
 
-    async def _run():
-        await edge_tts.Communicate(text, voice, rate="+5%").save(str(tmp_mp3))
+    emo = (seg or {}).get("emotion", "neutral")
+    spec = _EMOTION_DELIVERY.get(emo, _EMOTION_DELIVERY["neutral"])
+    pitch_hz = 0
+    rate_pct = 5
+    if expressive and seg:
+        base_delta = int(round(float(seg.get("pitch_delta_hz", 0) or 0)))
+        pitch_hz = max(-22, min(24, base_delta + spec["pitch_hz"]))
+        pace_wps = float(seg.get("pace_wps", 2.5) or 2.5)
+        pace_adj = int(round((pace_wps - 2.5) * 4.5))
+        rate_pct = max(-14, min(16, spec["rate_pct"] + max(-6, min(8, pace_adj))))
+
+    rate_arg = f"{rate_pct:+d}%"
+    pitch_arg = f"{pitch_hz:+d}Hz"
+
+    async def _run(use_prosody: bool):
+        if use_prosody and expressive:
+            await edge_tts.Communicate(text, voice, rate=rate_arg, pitch=pitch_arg).save(str(tmp_mp3))
+        else:
+            await edge_tts.Communicate(text, voice, rate="+4%").save(str(tmp_mp3))
 
     last_err = None
     ok = False
+    used_edge_prosody = False
     for attempt in range(3):
         loop = asyncio.new_event_loop()
         try:
-            loop.run_until_complete(_run())
+            use_p = (attempt == 0)
+            loop.run_until_complete(_run(use_prosody=use_p))
             if tmp_mp3.exists() and tmp_mp3.stat().st_size > 100:
                 ok = True
+                used_edge_prosody = use_p and expressive
                 break
         except Exception as exc:
             last_err = exc
-            time.sleep(1.2 * (attempt + 1))
+            time.sleep(0.8 * (attempt + 1))
         finally:
             loop.close()
 
@@ -496,11 +663,13 @@ def tts_edge_segment(text: str, target_lang: str, gender: str, out_wav: Path):
         except Exception:
             raise RuntimeError(last_err or "All TTS engines failed to connect.")
 
+    # Edge MP3 decodes at 24kHz natively; apply FFmpeg voice-artist EQ/energy mastering (and pitch shift if fallback ran)
+    af_chain = _voice_artist_af(seg, base_sr=24000, shift_pitch=(expressive and not used_edge_prosody), expressive=expressive)
     subprocess.run(
         [
             "ffmpeg", "-y", "-v", "error",
             "-i", str(tmp_mp3),
-            "-af", _trim_silence_af(),
+            "-af", af_chain,
             "-ar", "48000", "-ac", "2",
             str(out_wav),
         ],
@@ -511,22 +680,27 @@ def tts_edge_segment(text: str, target_lang: str, gender: str, out_wav: Path):
         tmp_mp3.unlink()
 
 
-def _estimate_segment_gender_yin(pcm_bytes: bytes, sr: int) -> Optional[str]:
-    """Estimate speaker gender ('male' | 'female') via YIN fundamental frequency."""
+def _analyze_segment_acoustics_yin(pcm_bytes: bytes, sr: int) -> dict:
+    """Measure speaker gender, median pitch (F0 Hz), pitch expressiveness (std), and RMS loudness."""
+    out = {"gender": None, "f0_hz": None, "f0_spread": 16.0, "rms_db": -22.0}
     try:
         import numpy as np
     except ImportError:
-        return None
+        return out
 
     pcm = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+    if len(pcm) < 64:
+        return out
+    rms_all = float(np.sqrt(np.mean(pcm * pcm))) + 1e-8
+    out["rms_db"] = 20.0 * float(np.log10(rms_all))
+
     frame_len = int(0.032 * sr)
     hop = int(0.016 * sr)
     min_lag = max(1, int(sr / 320.0))
     max_lag = int(sr / 75.0)
     if len(pcm) < frame_len + max_lag + 1:
-        return None
+        return out
 
-    rms_all = float(np.sqrt(np.mean(pcm * pcm))) + 1e-8
     taus = np.arange(1, max_lag + 1, dtype=np.float32)
     f0s: List[float] = []
 
@@ -556,45 +730,80 @@ def _estimate_segment_gender_yin(pcm_bytes: bytes, sr: int) -> Optional[str]:
         tau = idx + 1
         f0s.append(sr / float(tau))
 
-    if len(f0s) < 3:
-        return None
-    median_f0 = float(np.median(f0s))
-    return "female" if median_f0 >= 162.0 else "male"
+    if len(f0s) >= 3:
+        median_f0 = float(np.median(f0s))
+        q75, q25 = float(np.percentile(f0s, 75)), float(np.percentile(f0s, 25))
+        out["f0_hz"] = median_f0
+        out["f0_spread"] = max(6.0, q75 - q25)
+        out["gender"] = "female" if median_f0 >= 162.0 else "male"
+    return out
 
 
 def assign_segment_genders(wav_path: Path, segments: List[dict], voice_gender: str) -> None:
-    """Assign 'male' or 'female' voice per segment based on mode or pitch analysis."""
-    if voice_gender in ("male", "female"):
-        for seg in segments:
-            seg["gender"] = voice_gender
-        return
+    """Profile each segment's speaker gender, fundamental frequency, loudness & pace from original audio."""
+    forced = voice_gender in ("male", "female")
+    last_gender = voice_gender if forced else "male"
+    rms_list: List[float] = []
 
-    last_gender = "male"
     try:
         with wave.open(str(wav_path), "rb") as wf:
             sr = wf.getframerate() or 16000
             total_frames = wf.getnframes()
             sampwidth = wf.getsampwidth()
             nch = wf.getnchannels()
-            bytes_per_frame = sampwidth * nch
 
             for seg in segments:
                 s_frame = max(0, min(total_frames, int(seg["start"] * sr)))
                 e_frame = max(s_frame, min(total_frames, int(min(seg["end"], seg["start"] + 6.0) * sr)))
                 n_frames = e_frame - s_frame
-                detected = None
+                ac = {"gender": None, "f0_hz": None, "f0_spread": 16.0, "rms_db": -22.0}
                 if n_frames > int(0.15 * sr) and nch == 1 and sampwidth == 2:
                     wf.setpos(s_frame)
                     raw = wf.readframes(n_frames)
-                    detected = _estimate_segment_gender_yin(raw, sr)
-                if detected:
-                    last_gender = detected
-                    seg["gender"] = detected
+                    ac = _analyze_segment_acoustics_yin(raw, sr)
+
+                if forced:
+                    seg["gender"] = voice_gender
+                elif ac["gender"]:
+                    last_gender = ac["gender"]
+                    seg["gender"] = ac["gender"]
                 else:
                     seg["gender"] = last_gender
+
+                seg["f0_hz"] = ac["f0_hz"]
+                seg["f0_spread"] = round(ac["f0_spread"], 1)
+                seg["rms_db"] = ac["rms_db"]
+                rms_list.append(ac["rms_db"])
+                seg_dur = max(0.35, float(seg["end"]) - float(seg["start"]))
+                seg["pace_wps"] = round(len(seg.get("text", "").split()) / seg_dur, 2)
     except Exception:
         for seg in segments:
-            seg["gender"] = seg.get("gender", "male")
+            seg["gender"] = voice_gender if forced else seg.get("gender", "male")
+
+    # Compute relative energy (rel_db) vs video median speech volume & voice-frequency delta
+    if rms_list:
+        sorted_rms = sorted(rms_list)
+        med_rms = sorted_rms[len(sorted_rms) // 2]
+    else:
+        med_rms = -22.0
+
+    for seg in segments:
+        rel_db = float(seg.get("rms_db", med_rms)) - med_rms
+        seg["rel_db"] = round(max(-8.0, min(6.0, rel_db)), 2)
+        base_f0 = 212.0 if seg["gender"] == "female" else 124.0
+        f0 = seg.get("f0_hz")
+        if f0:
+            # Map original speaker Hz distance smoothly (~55% to keep neural voice ultra-natural)
+            seg["pitch_delta_hz"] = max(-18, min(22, int(round((float(f0) - base_f0) * 0.55))))
+        else:
+            seg["pitch_delta_hz"] = 0
+
+        if seg["rel_db"] <= -4.5:
+            seg["acoustic_emotion"] = "whisper"
+        elif seg["rel_db"] >= 2.8 or float(seg.get("f0_spread", 16.0)) >= 34.0:
+            seg["acoustic_emotion"] = "excited"
+        else:
+            seg["acoustic_emotion"] = "neutral"
 
 
 def write_duck_mask_wav(out_path: Path, total_frames: int, intervals_frames: List[tuple], sr: int = 48000) -> None:
@@ -750,16 +959,24 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
         def _synth_one(idx: int, seg: dict):
             seg_wav = work_dir / f"seg_{idx:03d}.wav"
             seg_gender = seg.get("gender", "male")
+            expressive = bool(getattr(req, "expressive_dub", True))
             used_gemini = False
             if req.voice_engine == "gemini" and keys:
-                used_gemini = tts_gemini_segment(seg["translated"], req.target_lang, seg_gender, keys, key_idx_ref, seg_wav)
+                used_gemini = tts_gemini_segment(
+                    seg["translated"], req.target_lang, seg_gender, keys, key_idx_ref, seg_wav,
+                    seg=seg, expressive=expressive,
+                )
             if not used_gemini:
-                tts_edge_segment(seg["translated"], req.target_lang, seg_gender, seg_wav)
+                tts_edge_segment(
+                    seg["translated"], req.target_lang, seg_gender, seg_wav,
+                    seg=seg, expressive=expressive,
+                )
 
-            slot = max(0.8, (segments[idx + 1]["start"] - seg["start"] - 0.08) if idx + 1 < total_segs else (duration - seg["start"]))
+            slot = max(0.8, (segments[idx + 1]["start"] - seg["start"] - 0.06) if idx + 1 < total_segs else (duration - seg["start"]))
             seg_dur = _wav_dur(seg_wav)
             if seg_dur > slot:
-                tempo = min(1.75, seg_dur / slot)
+                # Cap speed-up at 1.42x so emotional voice delivery stays natural without sounding rushed
+                tempo = min(1.42, seg_dur / slot)
                 fitted = work_dir / f"seg_{idx:03d}_fit.wav"
                 subprocess.run(
                     ["ffmpeg", "-y", "-v", "error", "-i", str(seg_wav), "-af", f"atempo={tempo:.3f}", "-ar", "48000", "-ac", "2", str(fitted)],
