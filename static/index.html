@@ -28,12 +28,48 @@
         <h1 class="text-2xl font-extrabold text-gray-900">Video Language Dubbing Studio</h1>
         <p class="text-sm text-gray-600">Upload any video and convert its speech into your preferred language</p>
       </div>
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <span id="sessionBadge" class="hidden text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800">Live</span>
+        <button onclick="toggleYtDrawer()" id="ytHeaderBtn" class="text-xs font-bold px-3 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 border border-red-200 text-red-800 transition">
+          <i class="fab fa-youtube text-red-600 mr-1"></i> <span id="ytHeaderLabel">Connect YouTube</span>
+        </button>
         <button onclick="toggleKeysDrawer()" class="text-xs font-bold px-3 py-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 border border-amber-300 text-amber-900 transition">
           <i class="fas fa-key mr-1"></i> Gemini Keys
         </button>
       </div>
     </div>
+
+    <!-- Session Disconnected Alert (shown if Kaggle/tunnel expires) -->
+    <div id="sessionAlert" class="hidden bg-red-50 border border-red-300 text-red-900 rounded-xl px-4 py-2.5 text-xs flex items-center justify-between gap-2">
+      <span><i class="fas fa-triangle-exclamation text-red-600 mr-1.5"></i><strong>Connection lost:</strong> Your Kaggle session expired or restarted. Double-click <code class="bg-red-100 px-1 rounded">start_kaggle.bat</code> on your PC to launch a fresh link.</span>
+    </div>
+
+    <!-- YouTube OAuth Drawer -->
+    <section id="ytDrawer" class="hidden card rounded-2xl p-4 space-y-3">
+      <div class="flex items-center justify-between">
+        <span class="text-sm font-bold text-gray-900"><i class="fab fa-youtube text-red-600 mr-1.5"></i>Direct YouTube Upload Setup (OAuth)</span>
+        <button type="button" onclick="toggleYtDrawer()" class="text-xs text-gray-500 hover:text-gray-800">Close</button>
+      </div>
+      <div class="bg-sky-50 border border-sky-200 rounded-xl p-2.5 text-[11px] text-sky-900 space-y-1">
+        <p>Add this <strong>Authorized Redirect URI</strong> in Google Cloud Console → OAuth Client:</p>
+        <div class="flex items-center gap-2">
+          <input id="ytRedirectUri" type="text" readonly class="flex-1 rounded-lg border border-sky-200 bg-white px-2 py-1 font-mono text-[11px]" />
+          <button type="button" onclick="copyField('ytRedirectUri', this)" class="px-2.5 py-1 rounded-lg bg-sky-600 text-white font-bold text-[11px]">Copy</button>
+        </div>
+      </div>
+      <div class="grid sm:grid-cols-2 gap-2">
+        <input id="ytClientId" type="text" placeholder="Google OAuth Client ID" class="rounded-xl border border-gray-300 px-3 py-2 text-xs font-mono focus:outline-none focus:border-amber-500" />
+        <input id="ytClientSecret" type="password" placeholder="Google OAuth Client Secret" class="rounded-xl border border-gray-300 px-3 py-2 text-xs font-mono focus:outline-none focus:border-amber-500" />
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <button type="button" onclick="saveYtConfig()" class="bg-amber-400 hover:bg-amber-500 text-gray-900 font-bold px-3.5 py-2 rounded-xl text-xs">Save Credentials</button>
+        <button type="button" onclick="connectYouTube()" class="bg-red-600 hover:bg-red-700 text-white font-bold px-3.5 py-2 rounded-xl text-xs">
+          <i class="fab fa-youtube mr-1"></i> Connect YouTube Channel
+        </button>
+        <button type="button" id="ytDisconnectBtn" onclick="disconnectYouTube()" class="hidden bg-gray-100 hover:bg-gray-200 text-gray-700 font-semibold px-3 py-2 rounded-xl text-xs">Disconnect</button>
+        <span id="ytConnStatus" class="text-xs text-gray-600"></span>
+      </div>
+    </section>
 
     <!-- Step 1: Upload Video -->
     <section class="card rounded-2xl p-4 space-y-3">
@@ -214,12 +250,67 @@
         <i class="fas fa-music mr-1.5"></i> Download Dubbed Audio (.m4a)
       </a>
 
-      <!-- Auto YouTube Packaging (yt-package / yt-seo / yt-chapters) -->
+      <!-- Manual Crop & Blur Editor (Before Download / Upload) -->
+      <div id="editorBox" class="border-t border-gray-200 pt-4 mt-2 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h4 class="font-bold text-gray-900 text-sm flex items-center gap-1.5">
+              <i class="fas fa-crop-simple text-amber-600"></i> Crop &amp; Manual Blur Editor
+            </h4>
+            <p class="text-[11px] text-gray-500">Seek the video above to any scene, click <strong>Grab Frame</strong>, then drag rectangles to blur logos/captions or crop</p>
+          </div>
+          <button type="button" onclick="toggleEditorPanel()" id="toggleEditorBtn" class="text-xs font-bold px-3 py-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 border border-amber-300 text-amber-900 transition">
+            Open Editor
+          </button>
+        </div>
+
+        <div id="editorPanel" class="hidden space-y-2.5 bg-amber-50/40 border border-amber-200 rounded-xl p-3">
+          <div class="flex flex-wrap items-center gap-1.5 text-xs">
+            <button type="button" id="toolBlurBtn" onclick="setEditorTool('blur')" class="btn-choice active px-3 py-1.5 rounded-lg text-xs">
+              <i class="fas fa-droplet mr-1"></i> Draw Blur Box
+            </button>
+            <button type="button" id="toolCropBtn" onclick="setEditorTool('crop')" class="btn-choice px-3 py-1.5 rounded-lg text-xs">
+              <i class="fas fa-crop mr-1"></i> Draw Crop Box
+            </button>
+            <button type="button" onclick="grabVideoFrame()" class="px-3 py-1.5 rounded-lg bg-white border border-gray-300 hover:bg-gray-50 font-semibold text-xs">
+              <i class="fas fa-camera mr-1"></i> Grab Frame
+            </button>
+            <div class="flex items-center gap-1.5 ml-auto text-[11px]">
+              <span class="text-gray-600 font-semibold">Blur:</span>
+              <input id="blurStrength" type="range" min="8" max="34" value="18" class="w-20 accent-amber-500" />
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span class="text-gray-600 font-semibold">Quick Crop:</span>
+            <button type="button" onclick="setPresetCrop('full')" class="px-2 py-1 rounded bg-white border border-gray-300 hover:bg-gray-50">Full</button>
+            <button type="button" onclick="setPresetCrop('9:16')" class="px-2 py-1 rounded bg-white border border-gray-300 hover:bg-gray-50">9:16 Shorts</button>
+            <button type="button" onclick="setPresetCrop('1:1')" class="px-2 py-1 rounded bg-white border border-gray-300 hover:bg-gray-50">1:1 Square</button>
+            <button type="button" onclick="setPresetCrop('4:5')" class="px-2 py-1 rounded bg-white border border-gray-300 hover:bg-gray-50">4:5</button>
+            <button type="button" onclick="setPresetCrop('16:9')" class="px-2 py-1 rounded bg-white border border-gray-300 hover:bg-gray-50">16:9</button>
+            <button type="button" onclick="undoBlurBox()" class="ml-auto px-2 py-1 rounded bg-white border border-gray-300 hover:bg-gray-50">Undo Blur</button>
+            <button type="button" onclick="clearEdits()" class="px-2 py-1 rounded bg-white border border-gray-300 hover:bg-gray-50 text-red-700">Clear All</button>
+          </div>
+
+          <div class="relative bg-black rounded-lg overflow-hidden flex justify-center">
+            <canvas id="editCanvas" class="max-w-full max-h-[340px] cursor-crosshair touch-none"></canvas>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span id="editorSummary" class="text-[11px] text-gray-600">No crop or blur boxes added yet.</span>
+            <button type="button" id="applyEditBtn" onclick="applyVideoEdits()" class="bg-sky-600 hover:bg-sky-700 text-white font-bold px-4 py-2 rounded-xl text-xs transition">
+              <i class="fas fa-wand-magic-sparkles mr-1"></i> Apply Crop &amp; Blur
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Auto YouTube Packaging + Gemini Thumbnail + Direct YouTube Upload -->
       <div id="ytPkgBox" class="hidden border-t border-gray-200 pt-4 mt-2 space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h4 class="font-bold text-gray-900 text-sm flex items-center gap-1.5">
-              <i class="fab fa-youtube text-red-600"></i> YouTube Title, Description &amp; Tags
+              <i class="fab fa-youtube text-red-600"></i> YouTube Title, Thumbnail, Description &amp; Tags
             </h4>
             <p class="text-[11px] text-gray-500">Auto-generated with <span class="font-semibold">yt-package</span>, <span class="font-semibold">yt-seo</span> &amp; <span class="font-semibold">yt-chapters</span></p>
           </div>
@@ -253,6 +344,26 @@
           </div>
         </div>
 
+        <!-- Gemini Thumbnail Prompt & Generator -->
+        <div class="bg-gray-50 border border-gray-200 rounded-xl p-3 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <label for="ytThumbPromptInput" class="text-xs font-bold text-gray-800">
+              <i class="fas fa-image text-amber-600 mr-1"></i> Thumbnail Prompt (YouTube Agent Skill)
+            </label>
+            <button type="button" id="genThumbBtn" onclick="generateThumbnail()" class="bg-amber-400 hover:bg-amber-500 text-gray-900 font-bold px-3 py-1.5 rounded-lg text-xs transition">
+              <i class="fas fa-sparkles mr-1"></i> Generate Image (Gemini)
+            </button>
+          </div>
+          <textarea id="ytThumbPromptInput" rows="2" class="w-full rounded-xl border border-gray-300 p-2 text-xs bg-white focus:outline-none focus:border-amber-500"></textarea>
+          <div id="ytThumbPreviewWrap" class="hidden space-y-2">
+            <img id="ytThumbImg" alt="Generated YouTube Thumbnail" class="w-full max-w-md rounded-xl border border-gray-300 shadow-sm" />
+            <div class="flex flex-wrap items-center gap-3 text-xs">
+              <a id="ytThumbDownload" href="#" download="thumbnail.jpg" class="text-sky-700 font-bold underline">Download Thumbnail</a>
+              <span id="ytThumbStatus" class="text-[11px] text-gray-600"></span>
+            </div>
+          </div>
+        </div>
+
         <div class="space-y-1">
           <div class="flex items-center justify-between text-xs">
             <label for="ytDescInput" class="font-bold text-gray-700">SEO Description &amp; Chapters</label>
@@ -268,6 +379,26 @@
           </div>
           <input id="ytTagsInput" type="text" class="w-full rounded-xl border border-gray-300 px-3 py-2 text-xs bg-white focus:outline-none focus:border-amber-500" />
         </div>
+
+        <!-- Direct Upload to YouTube -->
+        <div class="bg-red-50/70 border border-red-200 rounded-xl p-3 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-xs font-bold text-red-900"><i class="fab fa-youtube text-red-600 mr-1.5"></i>Direct Upload to YouTube</span>
+            <span id="ytUploadChannelBadge" class="text-[11px] text-red-800"></span>
+          </div>
+          <div class="grid sm:grid-cols-3 gap-2">
+            <select id="ytPrivacy" class="rounded-xl border border-gray-300 px-3 py-2 text-xs font-semibold bg-white">
+              <option value="private" selected>Private</option>
+              <option value="unlisted">Unlisted</option>
+              <option value="public">Public</option>
+            </select>
+            <input id="ytPublishAt" type="datetime-local" title="Optional schedule time (forces Private until publish)" class="sm:col-span-2 rounded-xl border border-gray-300 px-3 py-2 text-xs bg-white" />
+          </div>
+          <button type="button" id="ytUploadBtn" onclick="uploadToYouTube()" class="w-full bg-red-600 hover:bg-red-700 text-white font-bold py-2.5 rounded-xl text-xs transition flex items-center justify-center gap-1.5">
+            <i class="fab fa-youtube"></i> <span>Upload Final Video + Thumbnail to YouTube</span>
+          </button>
+          <p id="ytUploadResult" class="hidden text-xs font-semibold text-green-800 bg-green-50 border border-green-200 rounded-lg px-3 py-2"></p>
+        </div>
       </div>
     </section>
   </main>
@@ -277,6 +408,7 @@
     let uploadedAudioOnly = false;
     let selectedSourceFile = null;
     let lastBlobUrl = '';
+    let lastBlobFile = null;
     let _ffInstance = null;
     let _ffMountedDir = false;
     let voiceGender = 'auto';
@@ -284,6 +416,15 @@
     let captionBlurBand = 'off';
     let currentJobId = '';
     let pollTimer = null;
+    let ytConnected = false;
+
+    // Interactive Crop & Blur canvas state (normalized 0..1 coordinates)
+    let editorTool = 'blur';
+    let blurBoxes = [];
+    let cropRect = null;
+    let dragStart = null;
+    let dragCurrent = null;
+    let capturedFrame = null;
 
     async function getBrowserFFmpeg() {
       if (_ffInstance) return _ffInstance;
@@ -458,10 +599,302 @@
         document.getElementById('ytTitleMeta').innerText = `(${(pkg.title || '').length} chars)`;
       }
       document.getElementById('ytThumbInput').value = pkg.thumb_text || '';
+      document.getElementById('ytThumbPromptInput').value = pkg.thumb_prompt || '';
       document.getElementById('ytDescInput').value = pkg.description || '';
       const tags = pkg.tags || [];
       document.getElementById('ytTagsInput').value = tags.join(', ');
       document.getElementById('ytTagsCount').innerText = `(${tags.length}/15)`;
+    }
+
+    async function checkSessionHealth() {
+      const badge = document.getElementById('sessionBadge');
+      const alertBox = document.getElementById('sessionAlert');
+      try {
+        const res = await fetch('/api/session', { cache: 'no-store' });
+        if (!res.ok) throw new Error('offline');
+        const info = await res.json();
+        alertBox.classList.add('hidden');
+        if (info.is_kaggle) {
+          badge.classList.remove('hidden');
+          if (info.remaining_s !== null && info.remaining_s !== undefined) {
+            const hrs = Math.floor(info.remaining_s / 3600);
+            const mins = Math.floor((info.remaining_s % 3600) / 60);
+            badge.innerText = `Kaggle Live · ${hrs}h ${mins}m left`;
+          } else {
+            badge.innerText = 'Kaggle Live';
+          }
+        }
+      } catch (e) {
+        alertBox.classList.remove('hidden');
+        if (badge) {
+          badge.classList.remove('hidden');
+          badge.className = 'text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-red-50 border border-red-200 text-red-800';
+          badge.innerText = 'Disconnected';
+        }
+      }
+    }
+
+    function toggleYtDrawer() {
+      document.getElementById('ytDrawer').classList.toggle('hidden');
+    }
+
+    async function refreshYouTubeStatus() {
+      try {
+        const res = await fetch('/api/youtube/status');
+        const st = await res.json();
+        ytConnected = !!st.connected;
+        if (st.redirect_uri) document.getElementById('ytRedirectUri').value = st.redirect_uri;
+        const lbl = document.getElementById('ytHeaderLabel');
+        const disc = document.getElementById('ytDisconnectBtn');
+        const cs = document.getElementById('ytConnStatus');
+        const badge = document.getElementById('ytUploadChannelBadge');
+        if (st.connected) {
+          lbl.innerText = `YouTube: ${st.channel_title || 'Connected'}`;
+          disc.classList.remove('hidden');
+          cs.innerText = `Connected to "${st.channel_title || 'YouTube'}" ✓`;
+          badge.innerText = `Channel: ${st.channel_title || 'Connected'} ✓`;
+        } else {
+          lbl.innerText = st.configured ? 'Connect YouTube' : 'YouTube Setup';
+          disc.classList.add('hidden');
+          cs.innerText = st.configured ? 'Credentials saved. Click Connect YouTube Channel.' : 'Paste Google Client ID & Secret first.';
+          badge.innerText = 'Not connected (click Connect YouTube above)';
+        }
+      } catch (e) {}
+    }
+
+    async function saveYtConfig() {
+      const client_id = document.getElementById('ytClientId').value.trim();
+      const client_secret = document.getElementById('ytClientSecret').value.trim();
+      const res = await fetch('/api/youtube/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ client_id, client_secret })
+      });
+      const d = await res.json();
+      if (!res.ok) return alert(d.detail || 'Could not save credentials');
+      alert(d.message || 'Saved');
+      await refreshYouTubeStatus();
+    }
+
+    async function connectYouTube() {
+      const res = await fetch('/api/youtube/auth-url');
+      const d = await res.json();
+      if (!res.ok) {
+        document.getElementById('ytDrawer').classList.remove('hidden');
+        return alert(d.detail || 'Save Google Client ID & Secret first');
+      }
+      window.open(d.auth_url, 'yt_oauth', 'width=560,height=680');
+    }
+
+    async function disconnectYouTube() {
+      await fetch('/api/youtube/disconnect', { method: 'POST' });
+      await refreshYouTubeStatus();
+    }
+
+    window.addEventListener('message', (ev) => {
+      if (ev.data && ev.data.ytConnected) refreshYouTubeStatus();
+    });
+
+    async function generateThumbnail() {
+      if (!currentJobId) return alert('Finish dubbing a video first.');
+      const btn = document.getElementById('genThumbBtn');
+      const statusEl = document.getElementById('ytThumbStatus');
+      btn.disabled = true;
+      btn.innerHTML = '<i class="fas fa-spinner fa-spin mr-1"></i> Generating...';
+      try {
+        const res = await fetch(`/api/dub/jobs/${currentJobId}/thumbnail`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt: document.getElementById('ytThumbPromptInput').value,
+            thumb_text: document.getElementById('ytThumbInput').value
+          })
+        });
+        const d = await res.json();
+        if (!res.ok) throw new Error(d.detail || 'Thumbnail generation failed');
+        const cacheUrl = `${d.thumbnail_url}?t=${Date.now()}`;
+        document.getElementById('ytThumbImg').src = cacheUrl;
+        document.getElementById('ytThumbDownload').href = d.thumbnail_url;
+        document.getElementById('ytThumbPreviewWrap').classList.remove('hidden');
+        statusEl.innerText = d.warning ? d.warning : `Generated by ${d.source} ✓`;
+      } catch (err) {
+        alert(err.message || 'Thumbnail generation failed');
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = '<i class="fas fa-sparkles mr-1"></i> Generate Image (Gemini)';
+      }
+    }
+
+    function toggleEditorPanel() {
+      const panel = document.getElementById('editorPanel');
+      panel.classList.toggle('hidden');
+      document.getElementById('toggleEditorBtn').innerText = panel.classList.contains('hidden') ? 'Open Editor' : 'Hide Editor';
+      if (!panel.classList.contains('hidden')) grabVideoFrame();
+    }
+
+    function setEditorTool(tool) {
+      editorTool = tool;
+      document.getElementById('toolBlurBtn').classList.toggle('active', tool === 'blur');
+      document.getElementById('toolCropBtn').classList.toggle('active', tool === 'crop');
+    }
+
+    function grabVideoFrame() {
+      const vid = document.getElementById('resultVideo');
+      const cvs = document.getElementById('editCanvas');
+      if (!vid || !vid.videoWidth || !vid.videoHeight) return;
+      const off = document.createElement('canvas');
+      off.width = vid.videoWidth;
+      off.height = vid.videoHeight;
+      off.getContext('2d').drawImage(vid, 0, 0, off.width, off.height);
+      capturedFrame = off;
+      const maxW = 680;
+      const scale = Math.min(1, maxW / vid.videoWidth);
+      cvs.width = Math.round(vid.videoWidth * scale);
+      cvs.height = Math.round(vid.videoHeight * scale);
+      redrawEditorCanvas();
+    }
+
+    function redrawEditorCanvas() {
+      const cvs = document.getElementById('editCanvas');
+      const ctx = cvs.getContext('2d');
+      ctx.clearRect(0, 0, cvs.width, cvs.height);
+      if (capturedFrame) {
+        ctx.drawImage(capturedFrame, 0, 0, cvs.width, cvs.height);
+      } else {
+        ctx.fillStyle = '#111827';
+        ctx.fillRect(0, 0, cvs.width, cvs.height);
+      }
+
+      blurBoxes.forEach((b, i) => {
+        const rx = b.x * cvs.width, ry = b.y * cvs.height, rw = b.w * cvs.width, rh = b.h * cvs.height;
+        ctx.save();
+        ctx.fillStyle = 'rgba(250, 204, 21, 0.25)';
+        ctx.strokeStyle = '#facc15';
+        ctx.lineWidth = 2;
+        ctx.fillRect(rx, ry, rw, rh);
+        ctx.strokeRect(rx, ry, rw, rh);
+        ctx.fillStyle = '#facc15';
+        ctx.font = 'bold 12px sans-serif';
+        ctx.fillText(`BLUR #${i + 1}`, rx + 4, Math.max(14, ry + 14));
+        ctx.restore();
+      });
+
+      if (cropRect) {
+        const cx = cropRect.x * cvs.width, cy = cropRect.y * cvs.height, cw = cropRect.w * cvs.width, ch = cropRect.h * cvs.height;
+        ctx.save();
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+        ctx.fillRect(0, 0, cvs.width, cy);
+        ctx.fillRect(0, cy + ch, cvs.width, cvs.height - (cy + ch));
+        ctx.fillRect(0, cy, cx, ch);
+        ctx.fillRect(cx + cw, cy, cvs.width - (cx + cw), ch);
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 2.5;
+        ctx.strokeRect(cx, cy, cw, ch);
+        ctx.fillStyle = '#38bdf8';
+        ctx.font = 'bold 12px sans-serif';
+        ctx.fillText('CROP AREA', cx + 6, Math.max(14, cy + 16));
+        ctx.restore();
+      }
+
+      if (dragStart && dragCurrent) {
+        const x = Math.min(dragStart.x, dragCurrent.x) * cvs.width;
+        const y = Math.min(dragStart.y, dragCurrent.y) * cvs.height;
+        const w = Math.abs(dragCurrent.x - dragStart.x) * cvs.width;
+        const h = Math.abs(dragCurrent.y - dragStart.y) * cvs.height;
+        ctx.save();
+        ctx.strokeStyle = editorTool === 'crop' ? '#38bdf8' : '#facc15';
+        ctx.setLineDash([5, 4]);
+        ctx.lineWidth = 2;
+        ctx.strokeRect(x, y, w, h);
+        ctx.restore();
+      }
+
+      const parts = [];
+      if (cropRect) parts.push(`Crop (${Math.round(cropRect.w * 100)}%×${Math.round(cropRect.h * 100)}%)`);
+      if (blurBoxes.length) parts.push(`${blurBoxes.length} blur box${blurBoxes.length > 1 ? 'es' : ''}`);
+      document.getElementById('editorSummary').innerText = parts.length ? parts.join(' + ') : 'No crop or blur boxes added yet.';
+    }
+
+    function setPresetCrop(ratio) {
+      if (ratio === 'full') {
+        cropRect = null;
+        return redrawEditorCanvas();
+      }
+      const vid = document.getElementById('resultVideo');
+      const vw = (vid && vid.videoWidth) || 1280;
+      const vh = (vid && vid.videoHeight) || 720;
+      const srcRatio = vw / vh;
+      const map = { '9:16': 9 / 16, '1:1': 1, '4:5': 4 / 5, '16:9': 16 / 9 };
+      const targetRatio = map[ratio] || srcRatio;
+      let nw = 1, nh = 1;
+      if (targetRatio < srcRatio) {
+        nw = targetRatio / srcRatio;
+      } else {
+        nh = srcRatio / targetRatio;
+      }
+      cropRect = { x: (1 - nw) / 2, y: (1 - nh) / 2, w: nw, h: nh };
+      redrawEditorCanvas();
+    }
+
+    function undoBlurBox() {
+      blurBoxes.pop();
+      redrawEditorCanvas();
+    }
+
+    function clearEdits() {
+      blurBoxes = [];
+      cropRect = null;
+      redrawEditorCanvas();
+    }
+
+    function initEditorCanvasEvents() {
+      const cvs = document.getElementById('editCanvas');
+      if (!cvs || cvs.dataset.bound) return;
+      cvs.dataset.bound = '1';
+      const getPos = (ev) => {
+        const rect = cvs.getBoundingClientRect();
+        const clientX = ev.touches ? ev.touches[0].clientX : ev.clientX;
+        const clientY = ev.touches ? ev.touches[0].clientY : ev.clientY;
+        return {
+          x: Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)),
+          y: Math.max(0, Math.min(1, (clientY - rect.top) / rect.height)),
+        };
+      };
+      const start = (ev) => {
+        ev.preventDefault();
+        dragStart = getPos(ev);
+        dragCurrent = dragStart;
+      };
+      const move = (ev) => {
+        if (!dragStart) return;
+        ev.preventDefault();
+        dragCurrent = getPos(ev);
+        redrawEditorCanvas();
+      };
+      const end = () => {
+        if (!dragStart || !dragCurrent) return;
+        const x = Math.min(dragStart.x, dragCurrent.x);
+        const y = Math.min(dragStart.y, dragCurrent.y);
+        const w = Math.abs(dragCurrent.x - dragStart.x);
+        const h = Math.abs(dragCurrent.y - dragStart.y);
+        dragStart = null;
+        dragCurrent = null;
+        if (w >= 0.02 && h >= 0.02) {
+          if (editorTool === 'crop') {
+            cropRect = { x, y, w, h };
+          } else {
+            const strength = parseInt(document.getElementById('blurStrength').value || '18', 10);
+            blurBoxes.push({ x, y, w, h, strength });
+          }
+        }
+        redrawEditorCanvas();
+      };
+      cvs.addEventListener('mousedown', start);
+      window.addEventListener('mousemove', move);
+      window.addEventListener('mouseup', end);
+      cvs.addEventListener('touchstart', start, { passive: false });
+      cvs.addEventListener('touchmove', move, { passive: false });
+      cvs.addEventListener('touchend', end);
     }
 
     async function copyField(id, btn) {
@@ -560,38 +993,7 @@
       document.getElementById('uploadInfo').innerText = 'Instant ✓';
     }
 
-    async function uploadSelectedVideo(input) {
-      const file = input.files[0];
-      if (!file) return;
-      const wrap = document.getElementById('uploadProgWrap');
-      const bar = document.getElementById('uploadProgBar');
-      const txtEl = document.getElementById('uploadText');
-      const infoEl = document.getElementById('uploadInfo');
-      wrap.classList.remove('hidden');
-      bar.style.width = '2%';
-      infoEl.innerText = 'Preparing...';
-      selectedSourceFile = file;
-      uploadedAudioOnly = false;
-
-      let uploadBlob = file;
-      const useFastAudio = document.getElementById('fastAudioToggle')?.checked && file.size > 15 * 1024 * 1024;
-      if (useFastAudio) {
-        try {
-          uploadBlob = await extractAudioLocally(file, (msg) => { txtEl.innerText = msg; });
-          uploadedAudioOnly = true;
-          const origMb = (file.size / (1024 * 1024)).toFixed(1);
-          const audMb = (uploadBlob.size / (1024 * 1024)).toFixed(1);
-          infoEl.innerText = `Audio ${audMb} MB (was ${origMb} MB)`;
-        } catch (err) {
-          console.warn('Fast audio extraction fallback to full upload:', err);
-          uploadBlob = file;
-          uploadedAudioOnly = false;
-          infoEl.innerText = 'Uploading video...';
-        }
-      } else {
-        infoEl.innerText = 'Uploading...';
-      }
-
+    async function uploadBlobInChunks(uploadBlob, filename, onProgressText) {
       const totalSize = uploadBlob.size;
       const chunkLoadedMap = new Map();
       const updateProgress = () => {
@@ -601,9 +1003,7 @@
         const pct = Math.round((clamped / totalSize) * 100);
         const loadedMb = (clamped / (1024 * 1024)).toFixed(1);
         const totalMb = (totalSize / (1024 * 1024)).toFixed(1);
-        bar.style.width = `${pct}%`;
-        const label = uploadedAudioOnly ? 'Uploading audio' : `Uploading ${uploadBlob.name}`;
-        txtEl.innerText = `${label}... ${pct}% (${loadedMb} / ${totalMb} MB)`;
+        if (onProgressText) onProgressText(pct, loadedMb, totalMb);
       };
 
       const sendChunk = (uploadId, offset, blob) => new Promise((resolve, reject) => {
@@ -632,49 +1032,184 @@
         xhr.send(blob);
       });
 
-      try {
-        const initRes = await fetch('/api/dub/upload/init', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ filename: uploadBlob.name, size_bytes: totalSize })
-        });
-        const initData = await initRes.json();
-        if (!initRes.ok) throw new Error(initData.detail || 'Could not start upload');
+      const initRes = await fetch('/api/dub/upload/init', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename, size_bytes: totalSize })
+      });
+      const initData = await initRes.json();
+      if (!initRes.ok) throw new Error(initData.detail || 'Could not start upload');
 
-        const uploadId = initData.upload_id;
-        const chunkSize = initData.chunk_size || (4 * 1024 * 1024);
-        const offsets = [];
-        for (let off = 0; off < totalSize; off += chunkSize) offsets.push(off);
+      const uploadId = initData.upload_id;
+      const chunkSize = initData.chunk_size || (4 * 1024 * 1024);
+      const offsets = [];
+      for (let off = 0; off < totalSize; off += chunkSize) offsets.push(off);
 
-        let nextIdx = 0;
-        const workers = Array.from({ length: Math.min(3, offsets.length) }, async () => {
-          while (nextIdx < offsets.length) {
-            const off = offsets[nextIdx++];
-            const slice = uploadBlob.slice(off, Math.min(totalSize, off + chunkSize));
-            let lastErr = null;
-            for (let attempt = 0; attempt < 3; attempt++) {
-              try {
-                await sendChunk(uploadId, off, slice);
-                lastErr = null;
-                break;
-              } catch (err) {
-                lastErr = err;
-                await new Promise(r => setTimeout(r, 1200 * (attempt + 1)));
-              }
+      let nextIdx = 0;
+      const workers = Array.from({ length: Math.min(3, offsets.length) }, async () => {
+        while (nextIdx < offsets.length) {
+          const off = offsets[nextIdx++];
+          const slice = uploadBlob.slice(off, Math.min(totalSize, off + chunkSize));
+          let lastErr = null;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+              await sendChunk(uploadId, off, slice);
+              lastErr = null;
+              break;
+            } catch (err) {
+              lastErr = err;
+              await new Promise(r => setTimeout(r, 1200 * (attempt + 1)));
             }
-            if (lastErr) throw lastErr;
           }
-        });
-        await Promise.all(workers);
+          if (lastErr) throw lastErr;
+        }
+      });
+      await Promise.all(workers);
 
-        txtEl.innerText = `Finalizing ${uploadBlob.name}...`;
-        const finRes = await fetch('/api/dub/upload/finish', {
+      const finRes = await fetch('/api/dub/upload/finish', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ upload_id: uploadId })
+      });
+      const data = await finRes.json();
+      if (!finRes.ok) throw new Error(data.detail || 'Upload finish failed');
+      return data;
+    }
+
+    async function ensureServerMp4Attached(onStatus) {
+      if (!lastBlobFile || !currentJobId) return;
+      const up = await uploadBlobInChunks(lastBlobFile, lastBlobFile.name, (pct, lMb, tMb) => {
+        if (onStatus) onStatus(`Syncing final MP4 to server... ${pct}% (${lMb} / ${tMb} MB)`);
+      });
+      if (onStatus) onStatus('Attaching MP4 to job...');
+      const attRes = await fetch(`/api/dub/jobs/${currentJobId}/attach-video`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ upload_id: up.upload_id })
+      });
+      const attData = await attRes.json();
+      if (!attRes.ok) throw new Error(attData.detail || 'Could not attach MP4');
+      lastBlobFile = null;
+    }
+
+    async function applyVideoEdits() {
+      if (!currentJobId) return alert('Dub a video first.');
+      if (!cropRect && blurBoxes.length === 0) return alert('Draw a crop area or at least one blur box first.');
+      const btn = document.getElementById('applyEditBtn');
+      const summary = document.getElementById('editorSummary');
+      btn.disabled = true;
+      btn.innerHTML = '<i class="fas fa-spinner fa-spin mr-1"></i> Applying...';
+      try {
+        await ensureServerMp4Attached((msg) => { summary.innerText = msg; });
+        summary.innerText = 'Rendering cropped/blurred video on server...';
+        const res = await fetch(`/api/dub/jobs/${currentJobId}/edit`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ upload_id: uploadId })
+          body: JSON.stringify({ crop: cropRect, blur_boxes: blurBoxes })
         });
-        const data = await finRes.json();
-        if (!finRes.ok) throw new Error(data.detail || 'Upload finish failed');
+        const d = await res.json();
+        if (!res.ok) throw new Error(d.detail || 'Edit failed');
+
+        if (lastBlobUrl) {
+          URL.revokeObjectURL(lastBlobUrl);
+          lastBlobUrl = '';
+        }
+        const bustUrl = `${d.download_url}?t=${Date.now()}`;
+        document.getElementById('resultVideo').src = bustUrl;
+        document.getElementById('downloadLink').href = `${d.download_url}?download=1`;
+        document.getElementById('downloadLink').removeAttribute('download');
+        document.getElementById('downloadLink').innerHTML = '<i class="fas fa-download mr-1.5"></i> Download Dubbed MP4';
+        document.getElementById('resultSize').innerText = `${d.size_mb} MB`;
+        blurBoxes = [];
+        cropRect = null;
+        summary.innerText = `Updated video ready (${d.size_mb} MB) ✓`;
+      } catch (err) {
+        alert(err.message || 'Could not apply crop/blur');
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = '<i class="fas fa-wand-magic-sparkles mr-1"></i> Apply Crop & Blur';
+      }
+    }
+
+    async function uploadToYouTube() {
+      if (!currentJobId) return alert('Dub a video first.');
+      if (!ytConnected) {
+        document.getElementById('ytDrawer').classList.remove('hidden');
+        return alert('Connect your YouTube channel first (see YouTube Setup above).');
+      }
+      const btn = document.getElementById('ytUploadBtn');
+      const resEl = document.getElementById('ytUploadResult');
+      resEl.classList.add('hidden');
+      btn.disabled = true;
+      btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> <span>Preparing upload...</span>';
+      try {
+        await ensureServerMp4Attached((msg) => { btn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> <span>${msg}</span>`; });
+        btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> <span>Uploading to YouTube...</span>';
+        const rawPub = document.getElementById('ytPublishAt').value;
+        const publish_at = rawPub ? new Date(rawPub).toISOString() : '';
+        const res = await fetch('/api/youtube/upload', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            job_id: currentJobId,
+            title: document.getElementById('ytTitleInput').value,
+            description: document.getElementById('ytDescInput').value,
+            tags: document.getElementById('ytTagsInput').value,
+            privacy_status: document.getElementById('ytPrivacy').value,
+            publish_at
+          })
+        });
+        const d = await res.json();
+        if (!res.ok) throw new Error(d.detail || 'YouTube upload failed');
+        resEl.innerHTML = `Uploaded to YouTube (${d.privacy_status})! <a href="${d.url}" target="_blank" class="underline font-bold">${d.url}</a>`;
+        resEl.classList.remove('hidden');
+      } catch (err) {
+        alert(err.message || 'YouTube upload failed');
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = '<i class="fab fa-youtube"></i> <span>Upload Final Video + Thumbnail to YouTube</span>';
+      }
+    }
+
+    async function uploadSelectedVideo(input) {
+      const file = input.files[0];
+      if (!file) return;
+      const wrap = document.getElementById('uploadProgWrap');
+      const bar = document.getElementById('uploadProgBar');
+      const txtEl = document.getElementById('uploadText');
+      const infoEl = document.getElementById('uploadInfo');
+      wrap.classList.remove('hidden');
+      bar.style.width = '2%';
+      infoEl.innerText = 'Preparing...';
+      selectedSourceFile = file;
+      uploadedAudioOnly = false;
+      lastBlobFile = null;
+
+      let uploadBlob = file;
+      const useFastAudio = document.getElementById('fastAudioToggle')?.checked && file.size > 15 * 1024 * 1024;
+      if (useFastAudio) {
+        try {
+          uploadBlob = await extractAudioLocally(file, (msg) => { txtEl.innerText = msg; });
+          uploadedAudioOnly = true;
+          const origMb = (file.size / (1024 * 1024)).toFixed(1);
+          const audMb = (uploadBlob.size / (1024 * 1024)).toFixed(1);
+          infoEl.innerText = `Audio ${audMb} MB (was ${origMb} MB)`;
+        } catch (err) {
+          console.warn('Fast audio extraction fallback to full upload:', err);
+          uploadBlob = file;
+          uploadedAudioOnly = false;
+          infoEl.innerText = 'Uploading video...';
+        }
+      } else {
+        infoEl.innerText = 'Uploading...';
+      }
+
+      try {
+        const data = await uploadBlobInChunks(uploadBlob, uploadBlob.name, (pct, loadedMb, totalMb) => {
+          bar.style.width = `${pct}%`;
+          const label = uploadedAudioOnly ? 'Uploading audio' : `Uploading ${uploadBlob.name}`;
+          txtEl.innerText = `${label}... ${pct}% (${loadedMb} / ${totalMb} MB)`;
+        });
 
         uploadedId = data.upload_id;
         const origMb = (file.size / (1024 * 1024)).toFixed(1);
@@ -746,6 +1281,11 @@
           audioBtn.classList.add('hidden');
           document.getElementById('downloadLink').innerHTML = '<i class="fas fa-download mr-1.5"></i> Download Dubbed MP4';
           renderYtPkg(job.packaging || null);
+          document.getElementById('ytThumbPreviewWrap').classList.add('hidden');
+          document.getElementById('ytUploadResult').classList.add('hidden');
+          blurBoxes = [];
+          cropRect = null;
+          lastBlobFile = null;
           try {
             if (job.audio_only && selectedSourceFile) {
               const mp4Blob = await muxDubbedAudioLocally(
@@ -758,6 +1298,7 @@
               lastBlobUrl = URL.createObjectURL(mp4Blob);
               const outMb = (mp4Blob.size / (1024 * 1024)).toFixed(2);
               const outName = 'dubbed_' + selectedSourceFile.name.replace(/\.[^.]+$/, '') + '.mp4';
+              lastBlobFile = new File([mp4Blob], outName, { type: 'video/mp4' });
               document.getElementById('resultVideo').src = lastBlobUrl;
               document.getElementById('downloadLink').href = lastBlobUrl;
               document.getElementById('downloadLink').download = outName;
@@ -772,6 +1313,8 @@
               document.getElementById('resultSize').innerText = `${job.size_mb || ''} MB`;
             }
             document.getElementById('resultCard').classList.remove('hidden');
+            const rv = document.getElementById('resultVideo');
+            rv.onloadeddata = () => { if (!document.getElementById('editorPanel').classList.contains('hidden')) grabVideoFrame(); };
           } catch (muxErr) {
             console.error('Local mux fallback:', muxErr);
             document.getElementById('resultVideo').src = job.download_url;
@@ -793,7 +1336,13 @@
       }, 1200);
     }
 
-    document.addEventListener('DOMContentLoaded', () => { refreshKeys(); });
+    document.addEventListener('DOMContentLoaded', () => {
+      refreshKeys();
+      refreshYouTubeStatus();
+      initEditorCanvasEvents();
+      checkSessionHealth();
+      setInterval(checkSessionHealth, 90000);
+    });
   </script>
 </body>
 </html>

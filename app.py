@@ -18,7 +18,10 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+import youtube_uploader
 import yt_packaging
+
+SERVER_START_TIME = time.time()
 
 BASE_DIR = Path(__file__).resolve().parent
 UPLOADS_DIR = BASE_DIR / "uploads"
@@ -993,15 +996,329 @@ async def regenerate_youtube_packaging(job_id: str):
     lang_name = LANG_CONFIG.get(job.get("target_lang", "hi"), {}).get("name", "Hindi")
     duration = float(job.get("duration") or 60.0)
     orig_name = job.get("filename") or "video.mp4"
-    pkg = yt_packaging.generate_youtube_packaging(
-        segments=segments,
-        duration=duration,
-        target_lang_name=lang_name,
-        original_filename=orig_name,
-        gemini_keys=get_gemini_keys(),
+    loop = asyncio.get_running_loop()
+    pkg = await loop.run_in_executor(
+        None,
+        lambda: yt_packaging.generate_youtube_packaging(
+            segments=segments,
+            duration=duration,
+            target_lang_name=lang_name,
+            original_filename=orig_name,
+            gemini_keys=get_gemini_keys(),
+        ),
     )
     job["packaging"] = pkg
     return pkg
+
+
+@app.get("/api/session")
+async def session_info():
+    is_kaggle = bool(os.environ.get("KAGGLE_KERNEL_RUN_TYPE") or Path("/kaggle/working").exists())
+    expires_at = float(os.environ.get("SESSION_EXPIRES_AT") or 0)
+    remaining_s = max(0, int(expires_at - time.time())) if expires_at > 0 else None
+    return {
+        "ok": True,
+        "uptime_s": int(time.time() - SERVER_START_TIME),
+        "is_kaggle": is_kaggle,
+        "remaining_s": remaining_s,
+    }
+
+
+@app.post("/api/dub/jobs/{job_id}/attach-video")
+async def attach_job_video(job_id: str, request: Request):
+    """Attach a browser-remuxed MP4 (uploaded via chunked endpoints) to an audio-only job for editing/YouTube upload."""
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    body = await request.json()
+    upload_id = (body.get("upload_id") or "").strip()
+    src_path = UPLOADS_PATHS.get(upload_id)
+    if not src_path or not src_path.exists():
+        matches = list(UPLOADS_DIR.glob(f"{upload_id}.*"))
+        if not matches:
+            raise HTTPException(status_code=404, detail="Uploaded video file not found.")
+        src_path = matches[0]
+
+    meta = probe_media(src_path)
+    if not meta.get("has_video"):
+        raise HTTPException(status_code=400, detail="Attached file has no video track.")
+
+    out_filename = f"attached_{job_id}_{uuid.uuid4().hex[:5]}.mp4"
+    out_path = OUTPUTS_DIR / out_filename
+    src_path.replace(out_path)
+    UPLOADS_PATHS[upload_id] = out_path
+    size_mb = round(out_path.stat().st_size / (1024 * 1024), 2)
+    job.update({
+        "output_path": str(out_path),
+        "audio_only": False,
+        "download_url": f"/media/dub/{out_filename}",
+        "size_mb": size_mb,
+    })
+    return {"ok": True, "download_url": job["download_url"], "size_mb": size_mb}
+
+
+class BlurBox(BaseModel):
+    x: float
+    y: float
+    w: float
+    h: float
+    strength: int = 18
+
+
+class CropRect(BaseModel):
+    x: float
+    y: float
+    w: float
+    h: float
+
+
+class VideoEditRequest(BaseModel):
+    crop: Optional[CropRect] = None
+    blur_boxes: List[BlurBox] = []
+
+
+def _apply_video_edit_sync(in_path: Path, out_path: Path, req: VideoEditRequest) -> dict:
+    meta = probe_media(in_path)
+    if not meta.get("has_video"):
+        raise RuntimeError("No video track available to crop or blur.")
+    vw = max(16, int(meta["width"]))
+    vh = max(16, int(meta["height"]))
+
+    filters = []
+    cur = "0:v"
+
+    for idx, b in enumerate(req.blur_boxes[:12]):
+        bx = max(0, min(vw - 4, int(round(max(0.0, min(1.0, b.x)) * vw)) // 2 * 2))
+        by = max(0, min(vh - 4, int(round(max(0.0, min(1.0, b.y)) * vh)) // 2 * 2))
+        bw = max(8, min(vw - bx, int(round(max(0.01, min(1.0, b.w)) * vw)) // 2 * 2))
+        bh = max(8, min(vh - by, int(round(max(0.01, min(1.0, b.h)) * vh)) // 2 * 2))
+        rad = max(4, min(40, int(b.strength or 18)))
+        # boxblur luma/chroma radius must be <= min(bw, bh) // 2
+        safe_rad = max(1, min(rad, (min(bw, bh) // 2) - 1))
+        m_lbl = f"m{idx}"
+        c_lbl = f"c{idx}"
+        b_lbl = f"b{idx}"
+        out_lbl = f"v{idx}"
+        filters.append(f"[{cur}]split[{m_lbl}][{c_lbl}]")
+        filters.append(f"[{c_lbl}]crop={bw}:{bh}:{bx}:{by},boxblur={safe_rad}:2[{b_lbl}]")
+        filters.append(f"[{m_lbl}][{b_lbl}]overlay={bx}:{by}[{out_lbl}]")
+        cur = out_lbl
+
+    if req.crop is not None:
+        cx = max(0, min(vw - 16, int(round(max(0.0, min(1.0, req.crop.x)) * vw)) // 2 * 2))
+        cy = max(0, min(vh - 16, int(round(max(0.0, min(1.0, req.crop.y)) * vh)) // 2 * 2))
+        cw = max(16, min(vw - cx, int(round(max(0.05, min(1.0, req.crop.w)) * vw)) // 2 * 2))
+        ch = max(16, min(vh - cy, int(round(max(0.05, min(1.0, req.crop.h)) * vh)) // 2 * 2))
+        filters.append(f"[{cur}]crop={cw}:{ch}:{cx}:{cy}[vout]")
+        cur = "vout"
+
+    if not filters:
+        raise RuntimeError("Select a crop area or add at least one blur box.")
+
+    fc = ";".join(filters)
+    ff_timeout = max(1800, int(max(10.0, meta["duration"]) * 3))
+    cmd = [
+        "ffmpeg", "-y", "-v", "error",
+        "-i", str(in_path),
+        "-filter_complex", fc,
+        "-map", f"[{cur}]",
+        "-map", "0:a:0?",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+        "-c:a", "copy",
+    ]
+    if in_path.stat().st_size < 200 * 1024 * 1024:
+        cmd.extend(["-movflags", "+faststart"])
+    cmd.append(str(out_path))
+    subprocess.run(cmd, check=True, timeout=ff_timeout)
+    return {"size_mb": round(out_path.stat().st_size / (1024 * 1024), 2)}
+
+
+@app.post("/api/dub/jobs/{job_id}/edit")
+async def edit_job_video(job_id: str, req: VideoEditRequest):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    in_path = Path(job.get("output_path") or "")
+    if not in_path.exists():
+        raise HTTPException(status_code=404, detail="Video file not found on server.")
+
+    out_filename = f"edited_{job_id}_{uuid.uuid4().hex[:5]}.mp4"
+    out_path = OUTPUTS_DIR / out_filename
+    loop = asyncio.get_running_loop()
+    try:
+        res = await loop.run_in_executor(None, _apply_video_edit_sync, in_path, out_path, req)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Edit failed: {exc}")
+
+    job.update({
+        "output_path": str(out_path),
+        "download_url": f"/media/dub/{out_filename}",
+        "size_mb": res["size_mb"],
+    })
+    return {"ok": True, "download_url": job["download_url"], "size_mb": res["size_mb"]}
+
+
+class ThumbnailGenRequest(BaseModel):
+    prompt: str = ""
+    thumb_text: str = ""
+
+
+@app.post("/api/dub/jobs/{job_id}/thumbnail")
+async def generate_job_thumbnail(job_id: str, req: ThumbnailGenRequest):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    pkg = job.get("packaging") or {}
+    prompt = (req.prompt or pkg.get("thumb_prompt") or pkg.get("title") or "High contrast YouTube thumbnail").strip()
+    thumb_text = (req.thumb_text or pkg.get("thumb_text") or "WATCH NOW").strip()
+    out_base = OUTPUTS_DIR / f"thumb_{job_id}_{uuid.uuid4().hex[:4]}"
+    vid_path = Path(job.get("output_path") or "")
+    duration = float(job.get("duration") or 0.0)
+
+    loop = asyncio.get_running_loop()
+    res = await loop.run_in_executor(
+        None,
+        lambda: yt_packaging.generate_thumbnail_image(
+            prompt=prompt,
+            thumb_text=thumb_text,
+            gemini_keys=get_gemini_keys(),
+            out_path=out_base,
+            video_path=vid_path if vid_path.exists() else None,
+            duration=duration,
+        ),
+    )
+    thumb_path: Path = res["path"]
+    thumb_url = f"/media/thumb/{thumb_path.name}"
+    job["thumbnail_path"] = str(thumb_path)
+    job["thumbnail_url"] = thumb_url
+    return {
+        "thumbnail_url": thumb_url,
+        "source": res["source"],
+        "warning": res["warning"],
+    }
+
+
+@app.get("/media/thumb/{filename}")
+async def media_thumb(filename: str):
+    safe_name = Path(filename).name
+    path = OUTPUTS_DIR / safe_name
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Thumbnail not found")
+    mime = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
+    return FileResponse(path=str(path), media_type=mime)
+
+
+class YouTubeConfigRequest(BaseModel):
+    client_id: str = ""
+    client_secret: str = ""
+
+
+class YouTubeUploadRequest(BaseModel):
+    job_id: str
+    title: str = ""
+    description: str = ""
+    tags: str = ""
+    privacy_status: str = "private"
+    publish_at: str = ""
+
+
+def _public_callback_url(request: Request) -> str:
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip()
+    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
+    if host:
+        return f"{proto}://{host}/api/youtube/oauth2callback"
+    return str(request.url_for("youtube_oauth_callback"))
+
+
+@app.get("/api/youtube/status")
+async def youtube_status(request: Request):
+    st = youtube_uploader.get_yt_status()
+    st["redirect_uri"] = _public_callback_url(request)
+    return st
+
+
+@app.post("/api/youtube/config")
+async def youtube_config(req: YouTubeConfigRequest):
+    if not req.client_id.strip() or not req.client_secret.strip():
+        raise HTTPException(status_code=400, detail="Client ID and Client Secret are required.")
+    youtube_uploader.save_yt_config(req.client_id, req.client_secret)
+    return {"ok": True, "message": "Google OAuth credentials saved."}
+
+
+@app.get("/api/youtube/auth-url")
+async def youtube_auth_url(request: Request):
+    try:
+        url = youtube_uploader.build_yt_auth_url(_public_callback_url(request))
+        return {"auth_url": url}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/youtube/oauth2callback", name="youtube_oauth_callback", response_class=HTMLResponse)
+async def youtube_oauth_callback(request: Request, code: str = "", error: str = ""):
+    if error or not code:
+        return HTMLResponse(
+            f"<h3>YouTube connection cancelled</h3><p>{error or 'Missing auth code'}</p><script>window.close();</script>",
+            status_code=400,
+        )
+    try:
+        res = youtube_uploader.finish_yt_oauth(code, _public_callback_url(request))
+        ch = res.get("channel_title", "Connected")
+        return HTMLResponse(
+            f"<html><body style='font-family:sans-serif;padding:24px;'>"
+            f"<h2>Connected to YouTube: {ch}</h2>"
+            f"<p>You can close this window and return to Video Language Dubbing Studio.</p>"
+            f"<script>if(window.opener){{window.opener.postMessage({{ytConnected:true,channel:{json.dumps(ch)}}},'*');}}setTimeout(()=>window.close(),1200);</script>"
+            f"</body></html>"
+        )
+    except Exception as exc:
+        return HTMLResponse(f"<h3>YouTube OAuth Error</h3><pre>{exc}</pre>", status_code=500)
+
+
+@app.post("/api/youtube/disconnect")
+async def youtube_disconnect():
+    youtube_uploader.disconnect_yt()
+    return {"ok": True}
+
+
+@app.post("/api/youtube/upload")
+async def youtube_upload(req: YouTubeUploadRequest):
+    job = JOBS.get(req.job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    vid_path = Path(job.get("output_path") or "")
+    if not vid_path.exists() or vid_path.suffix.lower() not in (".mp4", ".mov", ".mkv", ".webm"):
+        raise HTTPException(
+            status_code=400,
+            detail="Full MP4 is not on server yet (Fast Audio-Only mode was used). Wait for auto-upload of the muxed MP4 first.",
+        )
+
+    pkg = job.get("packaging") or {}
+    title = (req.title or pkg.get("title") or job.get("filename") or "Dubbed Video").strip()
+    desc = (req.description or pkg.get("description") or "").strip()
+    tags_raw = req.tags or ",".join(pkg.get("tags") or [])
+    tags = [t.strip() for t in tags_raw.split(",") if t.strip()][:15]
+    thumb_path = Path(job["thumbnail_path"]) if job.get("thumbnail_path") else None
+    pub_at = req.publish_at.strip() or None
+
+    loop = asyncio.get_running_loop()
+    try:
+        yt_res = await loop.run_in_executor(
+            None,
+            lambda: youtube_uploader.upload_dubbed_to_youtube(
+                video_path=vid_path,
+                title=title,
+                description=desc,
+                tags=tags,
+                privacy_status=req.privacy_status,
+                publish_at_iso=pub_at,
+                thumbnail_path=thumb_path if (thumb_path and thumb_path.exists()) else None,
+            ),
+        )
+        job["youtube_upload"] = yt_res
+        return yt_res
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"YouTube upload failed: {exc}")
 
 
 @app.get("/media/dub/{filename}")

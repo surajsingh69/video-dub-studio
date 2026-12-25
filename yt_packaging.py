@@ -1,5 +1,9 @@
+import base64
 import json
+import os
 import re
+import subprocess
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -201,11 +205,12 @@ def generate_youtube_packaging(
             f"   - NO vague filler words (never use: amazing, incredible, insane, crazy, huge, massive, ultimate, best, powerful, secret, revolutionary, epic, perfect, complete, everything).\n"
             f"   - Never invent fake numbers or claims not present in the transcript.\n"
             f"2. Write 'thumb_text': MAXIMUM 3 WORDS, high contrast, MUST NOT repeat any non-stop word used in your top titles.\n"
-            f"3. Write 'search_queries': exactly 3 realistic search queries a viewer types to find this video.\n"
-            f"4. Write 'description_intro': 2 crisp opening lines (above the fold) that directly state what the viewer gets using those search query words, followed by 1 short paragraph explaining who it is for.\n"
-            f"5. {chap_hint}\n"
-            f"6. Write 'tags': up to 15 targeted tags (disambiguation, topic names, {target_lang_name} dub keywords; no spam).\n"
-            f"Return ONLY valid JSON with keys: titles, thumb_text, search_queries, description_intro, chapter_titles, tags.\n"
+            f"3. Write 'thumb_prompt': a vivid 16:9 YouTube thumbnail image prompt (following yt-package: clear main subject with expressive emotion/action, cinematic dramatic lighting, uncluttered high-contrast background leaving space for the bold 3-word text '{target_lang_name}', photorealistic, NO embedded text or watermarks).\n"
+            f"4. Write 'search_queries': exactly 3 realistic search queries a viewer types to find this video.\n"
+            f"5. Write 'description_intro': 2 crisp opening lines (above the fold) that directly state what the viewer gets using those search query words, followed by 1 short paragraph explaining who it is for.\n"
+            f"6. {chap_hint}\n"
+            f"7. Write 'tags': up to 15 targeted tags (disambiguation, topic names, {target_lang_name} dub keywords; no spam).\n"
+            f"Return ONLY valid JSON with keys: titles, thumb_text, thumb_prompt, search_queries, description_intro, chapter_titles, tags.\n"
             f"Filename hint: {clean_name or 'video'} (duration ~{dur_min} min)\n"
             f"Source transcript: {orig_excerpt}\n"
             f"Translated sample: {tr_excerpt}"
@@ -263,10 +268,19 @@ def generate_youtube_packaging(
                         if len(tags) >= 15:
                             break
 
+                    thumb_prompt = str(pkg.get("thumb_prompt") or "").strip()
+                    if not thumb_prompt:
+                        thumb_prompt = (
+                            f"Cinematic 16:9 YouTube thumbnail scene representing '{best_title}', "
+                            f"expressive focal subject on left, dramatic dark blue and amber rim lighting, "
+                            f"clean high-contrast negative space on right, sharp photorealistic detail, no text."
+                        )
+
                     return {
                         "title": scored[0]["title"],
                         "title_options": scored[:3],
                         "thumb_text": thumb_text,
+                        "thumb_prompt": thumb_prompt,
                         "description": desc,
                         "tags": tags,
                         "chapters": chapters_text,
@@ -313,10 +327,17 @@ def generate_youtube_packaging(
         if c and c.lower() not in {x.lower() for x in tags}:
             tags.append(c[:40])
 
+    thumb_prompt = (
+        f"Dramatic 16:9 YouTube thumbnail visual about {topic}, expressive main subject on the left, "
+        f"cinematic dark teal and warm amber rim lighting, clean dark negative space on the right for bold text, "
+        f"sharp high-contrast photography, no text or watermarks."
+    )
+
     return {
         "title": scored[0]["title"],
         "title_options": scored[:3],
         "thumb_text": thumb_text,
+        "thumb_prompt": thumb_prompt,
         "description": "\n".join(desc_parts),
         "tags": tags[:15],
         "chapters": chapters_text,
@@ -326,4 +347,154 @@ def generate_youtube_packaging(
             f"{topic} explained".lower(),
         ],
         "source": "rule+yt-package",
+    }
+
+
+def _render_fallback_thumbnail(
+    out_jpg: Path,
+    thumb_text: str,
+    video_path: Optional[Path] = None,
+    duration: float = 0.0,
+) -> Path:
+    """Render a crisp 1280x720 YouTube thumbnail from a video frame (or dark gradient card) + bold text."""
+    words = " ".join((thumb_text or "MUST WATCH").strip().split()[:3]).upper()
+    if video_path and video_path.exists() and video_path.suffix.lower() not in (".m4a", ".mp3", ".wav", ".mka"):
+        seek_t = min(max(1.0, duration * 0.35), max(0.5, duration - 1.0)) if duration > 1.5 else 0.2
+        safe_txt = words.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+        font_opt = "fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:" if os.name != "nt" else ""
+        vf = (
+            "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,"
+            "eq=contrast=1.14:saturation=1.22,"
+            "drawbox=x=0:y=ih*0.58:w=iw:h=ih*0.42:color=black@0.72:t=fill,"
+            f"drawtext={font_opt}text='{safe_txt}':fontcolor=#FFE600:fontsize=96:"
+            "borderw=6:bordercolor=black:x=(w-text_w)/2:y=h-text_h-52"
+        )
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-ss", f"{seek_t:.2f}",
+                "-i", str(video_path),
+                "-frames:v", "1",
+                "-vf", vf,
+                "-q:v", "2",
+                str(out_jpg),
+            ],
+            check=True,
+            timeout=30,
+        )
+        return out_jpg
+
+    # Graphic fallback using Pillow when no video file is on server
+    from PIL import Image, ImageDraw, ImageFont
+
+    img = Image.new("RGB", (1280, 720), (16, 20, 34))
+    draw = ImageDraw.Draw(img)
+    for y in range(720):
+        t = y / 719.0
+        r = int(15 + 32 * (1 - t))
+        g = int(20 + 48 * t)
+        b = int(38 + 65 * (1 - t))
+        draw.line([(0, y), (1280, y)], fill=(r, g, b))
+    draw.ellipse([760, -80, 1380, 540], fill=(245, 158, 11))
+    draw.ellipse([790, -50, 1350, 510], fill=(24, 30, 50))
+
+    font = None
+    for fp in (
+        "C:/Windows/Fonts/impact.ttf",
+        "C:/Windows/Fonts/arialbd.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ):
+        if Path(fp).exists():
+            try:
+                font = ImageFont.truetype(fp, 112)
+                break
+            except Exception:
+                pass
+    if font is None:
+        font = ImageFont.load_default()
+
+    bbox = draw.textbbox((0, 0), words, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    tx, ty = max(60, (1280 - tw) // 2), (720 - th) // 2 - 20
+    draw.text((tx + 6, ty + 6), words, font=font, fill=(0, 0, 0))
+    draw.text((tx, ty), words, font=font, fill=(250, 204, 21))
+    img.save(str(out_jpg), quality=92)
+    return out_jpg
+
+
+def generate_thumbnail_image(
+    prompt: str,
+    thumb_text: str,
+    gemini_keys: List[str],
+    out_path: Path,
+    video_path: Optional[Path] = None,
+    duration: float = 0.0,
+) -> dict:
+    """
+    Generate a 16:9 thumbnail image using Gemini image models from the yt-package prompt.
+    Automatically falls back to rendering a high-contrast video-frame / graphic thumbnail if Gemini quota is exhausted.
+    """
+    full_prompt = (
+        f"{prompt.strip()}\n"
+        f"Style: viral high-CTR 16:9 YouTube thumbnail, crisp focal point, dramatic contrast, "
+        f"clean composition. Do not include random garbled text."
+    )
+    body = {
+        "contents": [{"parts": [{"text": full_prompt}]}],
+        "generationConfig": {
+            "responseModalities": ["IMAGE", "TEXT"],
+            "imageConfig": {"aspectRatio": "16:9"},
+        },
+    }
+
+    last_err = ""
+    if gemini_keys:
+        for model in (
+            "gemini-3.1-flash-image-preview",
+            "gemini-2.5-flash-image",
+            "gemini-3.1-flash-lite-image",
+            "gemini-3-pro-image",
+        ):
+            for key in gemini_keys[:6]:
+                try:
+                    req = urllib.request.Request(
+                        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                        data=json.dumps(body).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "x-goog-api-key": key},
+                    )
+                    with urllib.request.urlopen(req, timeout=45) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    for part in data["candidates"][0]["content"]["parts"]:
+                        inline = part.get("inlineData") or {}
+                        b64 = inline.get("data")
+                        if b64:
+                            mime = inline.get("mimeType", "image/png")
+                            ext = ".jpg" if "jpeg" in mime or "jpg" in mime else ".png"
+                            final_path = out_path.with_suffix(ext)
+                            final_path.write_bytes(base64.b64decode(b64))
+                            return {
+                                "path": final_path,
+                                "source": f"gemini:{model}",
+                                "warning": "",
+                            }
+                except urllib.error.HTTPError as he:
+                    try:
+                        err_json = json.loads(he.read().decode("utf-8"))
+                        last_err = err_json.get("error", {}).get("message", f"HTTP {he.code}")
+                    except Exception:
+                        last_err = f"HTTP {he.code}"
+                except Exception as exc:
+                    last_err = str(exc)
+
+    fallback_jpg = out_path.with_suffix(".jpg")
+    _render_fallback_thumbnail(fallback_jpg, thumb_text, video_path=video_path, duration=duration)
+    warn = (
+        f"Gemini image API quota/access limit hit ({last_err[:120]}); rendered high-contrast video-frame thumbnail instead."
+        if last_err
+        else "No Gemini API key configured; rendered high-contrast video-frame thumbnail instead."
+    )
+    return {
+        "path": fallback_jpg,
+        "source": "ffmpeg-fallback",
+        "warning": warn,
     }

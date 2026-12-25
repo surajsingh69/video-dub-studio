@@ -19,9 +19,10 @@ Dub any video into **14 languages** (Hindi, English, Urdu, Tamil, Telugu, Bengal
 - **Auto Male & Female Voice Matching (`Auto (Match)`)**: Detects each speaker's pitch per segment using YIN fundamental-frequency estimation (`app.py`) and matches male/female voices automatically, or lets you force `Male` / `Female`.
 - **Unlimited Free TTS + Optional Gemini AI**: Uses Microsoft Edge Neural voices (`edge-tts`) with Google Translate TTS fallback (zero API limits), or optional Gemini TTS (`gemini-2.5-flash-preview-tts`).
 - **Fast Audio-Only Upload & Local Remux**: For videos over 15 MB, extracts only the audio track locally in the browser using `ffmpeg.wasm`, uploads in 3× parallel 4 MB chunks, and remuxes the dubbed audio back onto your original video locally (up to ~25× smaller transfer).
-- **Caption Blur (`Off` / `Bottom` / `Wide` / `Top`)**: Blurs out existing burned-in subtitles on the final MP4.
-- **Auto YouTube Packaging (`yt_packaging.py`)**: Generates scored title options (≤60-char desktop / ≤40-char mobile checks), ≤3-word non-overlapping thumbnail text, SEO description, validated `0:00` chapters, and up to 15 targeted tags with 1-click Copy & Regenerate.
-- **Local + 1-Click Kaggle Hosting**: Run locally on your own machine or deploy with 1 click to a free private Kaggle Notebook (30 GB RAM) via Cloudflare Tunnel.
+- **Caption Blur (`Off` / `Bottom` / `Wide` / `Top`) + Interactive Crop & Blur Editor**: Auto-blur burned-in subtitles, or grab any frame on an interactive canvas before downloading/uploading to draw custom blur boxes (watermarks, logos, faces) and custom or preset crops (`9:16` Shorts, `1:1`, `4:5`, `16:9`).
+- **Auto YouTube Packaging (`yt_packaging.py`)**: Generates scored title options (≤60-char desktop / ≤40-char mobile checks), ≤3-word non-overlapping thumbnail text, a visual **Thumbnail Image Prompt**, SEO description, validated `0:00` chapters, and up to 15 targeted tags with 1-click Copy & Regenerate.
+- **Gemini Thumbnail Generator & Direct YouTube Upload (`youtube_uploader.py`)**: Generate a 16:9 thumbnail with Gemini image models (`gemini-3.1-flash-image-preview` / `gemini-2.5-flash-image`, with high-contrast frame fallback if image quota is exhausted), connect your YouTube channel via OAuth, and upload or schedule the final cropped/blurred video + thumbnail directly to YouTube.
+- **Local + 1-Click Kaggle Hosting**: Run locally on your own machine or deploy with 1 click to a free private Kaggle Notebook (30 GB RAM) via Cloudflare Tunnel (with optional permanent `CF_TUNNEL_TOKEN`).
 
 ---
 
@@ -105,15 +106,26 @@ What it does automatically:
 2. Installs any missing packages on Kaggle, starts Uvicorn + Cloudflare Tunnel, verifies `/health`, saves the active URL in `temp/kaggle_url.txt`, and opens it in your browser.
 3. Subsequent runs reuse the live session instantly if it is still active.
 
-Useful flags:
+Useful flags & Kaggle tunnel notes:
 - `--redeploy` — force a fresh push to Kaggle
 - `--gpu` — request a Kaggle GPU (uses CUDA `float16` for faster Whisper transcription)
-- `--no-keys` — deploy without uploading local `gemini_keys.txt`
+- `--no-keys` — deploy without uploading local `gemini_keys.txt` / YouTube OAuth files
 - `--no-browser` — print the live URL without opening a browser tab
+- **Session lifetime & permanent URL**: Free Kaggle runs stay active up to **11.5 hours**; once a session ends (or if a quick tunnel disconnects), `*.trycloudflare.com` DNS records expire (`Server Not Found`). The UI shows a live countdown/disconnect banner—re-run `start_kaggle.bat` for a fresh link, or set `CF_TUNNEL_TOKEN` + `CF_TUNNEL_URL` (from a free Cloudflare Zero Trust tunnel) before running `start_kaggle.bat` for a permanent non-expiring URL.
 
 ---
 
-## 4. Docker Setup
+## 4. Direct YouTube Upload Setup (Optional)
+
+1. In [Google Cloud Console](https://console.cloud.google.com/), enable **YouTube Data API v3** and create an **OAuth 2.0 Client ID (Web application)**.
+2. Click **YouTube Setup** in the app header, copy the shown **Authorized Redirect URI** (e.g. `http://127.0.0.1:8001/api/youtube/oauth2callback` locally, or your tunnel callback URL on Kaggle), and add it in Google Cloud Console.
+3. Paste your **Client ID** and **Client Secret**, click **Save Credentials**, then **Connect YouTube Channel**.
+
+> `youtube_creds.json` and `youtube_token.json` are listed in `.gitignore` and never pushed to GitHub.
+
+---
+
+## 5. Docker Setup
 
 ```bash
 docker build -t video-dub-studio .
@@ -127,12 +139,14 @@ Open **http://127.0.0.1:10000**.
 
 ---
 
-## 5. Environment Variables
+## 6. Environment Variables
 
 | Variable | Default | Description |
 |---|---|---|
 | `WHISPER_MODEL` | `base` (local) / `tiny` (when `PORT` is set) | Whisper model size (`tiny`, `base`, `small`, `medium`, `large-v3`) |
 | `GEMINI_API_KEYS` | *(empty)* | Comma- or newline-separated Gemini API keys (fallback: `gemini_keys.txt`) |
+| `CF_TUNNEL_TOKEN` | *(empty)* | Optional Cloudflare Named Tunnel token for a permanent URL on Kaggle |
+| `CF_TUNNEL_URL` | *(empty)* | Public hostname URL for your `CF_TUNNEL_TOKEN` tunnel |
 | `PORT` | `8001` | Server listen port |
 | `HOST` | `127.0.0.1` (`0.0.0.0` if `PORT` is set) | Server bind host |
 
@@ -141,8 +155,9 @@ Open **http://127.0.0.1:10000**.
 ## Project Structure
 
 ```text
-├── app.py                     # FastAPI backend, Whisper STT, YIN speaker gender detection, TTS & FFmpeg pipeline
-├── yt_packaging.py            # YouTube title linter, thumbnail text, SEO description, chapters & tags generator
+├── app.py                     # FastAPI backend, Whisper STT, YIN speaker gender detection, TTS, crop/blur & YouTube routes
+├── yt_packaging.py            # YouTube title linter, thumbnail prompt/image generator, SEO description, chapters & tags
+├── youtube_uploader.py        # Google OAuth 2.0 + resumable YouTube video & thumbnail uploader
 ├── deploy_kaggle.py           # 1-click private Kaggle deployer + Cloudflare Tunnel auto-launcher
 ├── static/
 │   ├── index.html             # Web UI (Fast Audio-Only ffmpeg.wasm uploader, Caption Blur, YouTube Packaging)

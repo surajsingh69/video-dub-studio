@@ -125,6 +125,7 @@ def build_remote_script(whisper_model: str, include_keys: bool) -> str:
     files_b64 = {
         "app.py": base64.b64encode((BASE_DIR / "app.py").read_bytes()).decode("ascii"),
         "yt_packaging.py": base64.b64encode((BASE_DIR / "yt_packaging.py").read_bytes()).decode("ascii"),
+        "youtube_uploader.py": base64.b64encode((BASE_DIR / "youtube_uploader.py").read_bytes()).decode("ascii"),
         "requirements.txt": base64.b64encode((BASE_DIR / "requirements.txt").read_bytes()).decode("ascii"),
     }
     static_root = BASE_DIR / "static"
@@ -132,9 +133,12 @@ def build_remote_script(whisper_model: str, include_keys: bool) -> str:
         if p.is_file():
             rel = p.relative_to(BASE_DIR).as_posix()
             files_b64[rel] = base64.b64encode(p.read_bytes()).decode("ascii")
-    keys_path = BASE_DIR / "gemini_keys.txt"
-    if include_keys and keys_path.exists():
-        files_b64["gemini_keys.txt"] = base64.b64encode(keys_path.read_bytes()).decode("ascii")
+    if include_keys:
+        for secret_name in ("gemini_keys.txt", "youtube_creds.json", "youtube_token.json"):
+            sp = BASE_DIR / secret_name
+            if sp.exists():
+                files_b64[secret_name] = base64.b64encode(sp.read_bytes()).decode("ascii")
+    cf_token = os.environ.get("CF_TUNNEL_TOKEN", "").strip()
 
     payload_json = json.dumps(files_b64)
     return f'''import base64
@@ -150,6 +154,7 @@ import urllib.request
 from pathlib import Path
 
 WHISPER_MODEL = {json.dumps(whisper_model)}
+CF_TUNNEL_TOKEN = {json.dumps(cf_token)}
 FILES_B64 = json.loads({json.dumps(payload_json)})
 
 WORK = Path("/kaggle/working/dub-studio")
@@ -177,6 +182,10 @@ for mod, pkg in [
     ("faster_whisper", "faster-whisper"),
     ("edge_tts", "edge-tts"),
     ("numpy", "numpy"),
+    ("PIL", "pillow"),
+    ("googleapiclient.discovery", "google-api-python-client"),
+    ("google_auth_oauthlib.flow", "google-auth-oauthlib"),
+    ("google.auth.transport.requests", "google-auth-httplib2"),
 ]:
     try:
         __import__(mod)
@@ -194,6 +203,7 @@ else:
 
 env = os.environ.copy()
 env["WHISPER_MODEL"] = WHISPER_MODEL
+env["SESSION_EXPIRES_AT"] = str(int(time.time() + 11.5 * 3600))
 env.pop("PORT", None)
 
 print("[4/4] Starting Dubbing Studio server...", flush=True)
@@ -230,6 +240,7 @@ def _auth_ns_ready(hostname: str) -> bool:
     import socket, struct
     qname = b"".join(bytes([len(p)]) + p.encode() for p in hostname.split(".")) + b"\\x00"
     pkt = struct.pack(">HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0) + qname + struct.pack(">HH", 1, 1)
+    auth_ok = False
     for ns_host in ("kevin.ns.cloudflare.com", "dns.cloudflare.com"):
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.settimeout(3)
@@ -239,16 +250,29 @@ def _auth_ns_ready(hostname: str) -> bool:
             rcode = resp[3] & 0x0F
             ancount = struct.unpack(">H", resp[6:8])[0]
             if rcode == 0 and ancount > 0:
-                return True
+                auth_ok = True
+                break
         except Exception:
             pass
         finally:
             s.close()
-    return False
+    if not auth_ok:
+        return False
+    # Also confirm Cloudflare 1.1.1.1 DoH (used by Firefox/Chrome DoH) resolves the subdomain
+    try:
+        req = urllib.request.Request(
+            f"https://1.1.1.1/dns-query?name={{hostname}}&type=A",
+            headers={{"Accept": "application/dns-json", "User-Agent": "Mozilla/5.0"}},
+        )
+        with urllib.request.urlopen(req, timeout=4) as r:
+            ans = json.loads(r.read().decode("utf-8")).get("Answer", [])
+        return any(a.get("type") == 1 for a in ans)
+    except Exception:
+        return True
 
 
 def start_tunnel():
-    # Primary: Cloudflare quick tunnel (stays stable for hours, no browser warning page)
+    # Primary: Cloudflare Tunnel (supports optional permanent CF_TUNNEL_TOKEN or free quick tunnel)
     cf_bin = Path("/tmp/cloudflared")
     if not cf_bin.exists():
         print("[tunnel] Downloading cloudflared...", flush=True)
@@ -265,9 +289,19 @@ def start_tunnel():
             if cf_bin.exists():
                 cf_bin.unlink()
 
+    if cf_bin.exists() and CF_TUNNEL_TOKEN:
+        proc = subprocess.Popen(
+            [str(cf_bin), "tunnel", "--no-autoupdate", "run", "--token", CF_TUNNEL_TOKEN],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        threading.Thread(target=_drain, args=(proc.stdout,), daemon=True).start()
+        return proc, os.environ.get("CF_TUNNEL_URL", "https://your-named-tunnel.example.com")
+
     if cf_bin.exists():
         proc = subprocess.Popen(
-            [str(cf_bin), "tunnel", "--url", "http://127.0.0.1:8001", "--protocol", "http2", "--no-autoupdate"],
+            [str(cf_bin), "tunnel", "--url", "http://127.0.0.1:8001", "--protocol", "http2", "--ha-connections", "2", "--no-autoupdate"],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -291,7 +325,7 @@ def start_tunnel():
         if public_url and registered:
             threading.Thread(target=_drain, args=(proc.stdout,), daemon=True).start()
             host = public_url.replace("https://", "")
-            dns_deadline = time.time() + 45
+            dns_deadline = time.time() + 50
             while time.time() < dns_deadline:
                 if _auth_ns_ready(host):
                     return proc, public_url
@@ -364,9 +398,10 @@ print("==========================================", flush=True)
 print("LIVE DUB STUDIO URL:", app_url, flush=True)
 print("==========================================", flush=True)
 
-# Keep Kaggle session alive up to 10.5 hours
+# Keep Kaggle session alive up to 11.5 hours (with tunnel health self-check)
 start_t = time.time()
-while time.time() - start_t < 10.5 * 3600:
+last_ext_check = time.time()
+while time.time() - start_t < 11.5 * 3600:
     if srv.poll() is not None:
         print("Server exited unexpectedly, restarting...", flush=True)
         srv = subprocess.Popen(
@@ -379,6 +414,21 @@ while time.time() - start_t < 10.5 * 3600:
         tun, app_url = start_tunnel()
         if app_url:
             print("LIVE DUB STUDIO URL:", app_url, flush=True)
+    elif app_url and (time.time() - last_ext_check) >= 180:
+        last_ext_check = time.time()
+        try:
+            with urllib.request.urlopen(f"{{app_url}}/health", timeout=8) as r:
+                if r.status != 200:
+                    raise RuntimeError("non-200")
+        except Exception:
+            print("Tunnel health check failed, reconnecting...", flush=True)
+            try:
+                tun.terminate()
+            except Exception:
+                pass
+            tun, app_url = start_tunnel()
+            if app_url:
+                print("LIVE DUB STUDIO URL:", app_url, flush=True)
     time.sleep(15)
 '''
 
