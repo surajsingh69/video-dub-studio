@@ -174,8 +174,54 @@
           <button type="button" id="blurWideBtn" onclick="setCaptionBlur('wide')" class="btn-choice flex-1 py-2 rounded-xl text-xs">Wide</button>
           <button type="button" id="blurTopBtn" onclick="setCaptionBlur('top')" class="btn-choice flex-1 py-2 rounded-xl text-xs">Top</button>
         </div>
-        <p id="blurHint" class="hidden text-[11px] text-amber-700">Applies blur to the final video. (For very long &gt;100 MB videos, uncheck Fast Audio-Only above for faster server blur.)</p>
+        <p id="blurHint" class="hidden text-[11px] text-amber-700">Applies blur to the final video automatically (falls back to server blur for long HD videos).</p>
       </div>
+    </section>
+
+    <!-- Step 4b: Copyright-Free Background Music (Manhwa & Storytelling) -->
+    <section class="card rounded-2xl p-4 space-y-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2.5">
+          <span class="num-badge w-6 h-6 rounded-md text-xs flex items-center justify-center"><i class="fas fa-music text-[10px]"></i></span>
+          <span class="font-bold text-gray-900 text-sm">Copyright-Free Background Music</span>
+          <span class="text-[11px] px-2 py-0.5 rounded-full bg-green-100 text-green-800 font-semibold">Manhwa &amp; Storytelling • Safe to Monetize</span>
+        </div>
+        <span id="bgmStatusText" class="text-xs text-gray-500">Auto-ducks under voiceover</span>
+      </div>
+      <div class="grid sm:grid-cols-12 gap-2.5 items-center">
+        <select id="bgmPresetSelect" onchange="onBgmPresetChange()" class="sm:col-span-6 rounded-xl border border-gray-300 px-3 py-2 text-xs font-semibold bg-white focus:outline-none focus:border-amber-500">
+          <option value="none" selected>None (No added background music)</option>
+          <optgroup label="Manhwa &amp; Action Storytelling">
+            <option value="manhwa_action">Manhwa Action / Fight (Tense Pulse)</option>
+            <option value="manhwa_dark">Manhwa Dungeon / Dark Aura (Eerie Pad)</option>
+            <option value="story_twist">Plot Twist &amp; Epic Reveal (Rising Strings)</option>
+          </optgroup>
+          <optgroup label="Storytelling, Drama &amp; Mystery">
+            <option value="story_mystery">Story Mystery &amp; Secrets (Muted Piano)</option>
+            <option value="story_sad">Emotional / Sad Flashback (Soft Piano Pad)</option>
+            <option value="story_reflective">Emotional Storytelling / Past (Warm Piano)</option>
+            <option value="story_suspense">Thriller &amp; Creepy Suspense (Dark Drone)</option>
+            <option value="story_history">Lore / Serious History (Cello &amp; Piano)</option>
+            <option value="story_lofi">Chill Recap / Lo-Fi (Rhodes Chords)</option>
+            <option value="story_hopeful">Happy Ending / Inspiring (Warm Uplift)</option>
+          </optgroup>
+        </select>
+        <div class="sm:col-span-3 flex items-center gap-2 bg-amber-50/60 border border-amber-200 rounded-xl px-2.5 py-1.5">
+          <span class="text-[11px] font-semibold text-gray-700 whitespace-nowrap">Level:</span>
+          <input id="bgmVolumeSlider" type="range" min="0.08" max="0.45" step="0.02" value="0.22" oninput="updateBgmVolLabel()" class="w-full accent-amber-500" />
+          <span id="bgmVolLabel" class="text-[11px] font-bold text-amber-900 w-8 text-right">22%</span>
+        </div>
+        <div class="sm:col-span-3 flex gap-1.5">
+          <button type="button" id="bgmPreviewBtn" onclick="toggleBgmPreview()" disabled class="flex-1 bg-white hover:bg-gray-50 disabled:opacity-45 border border-gray-300 text-gray-800 font-semibold px-2.5 py-2 rounded-xl text-xs whitespace-nowrap">
+            <i class="fas fa-play mr-1"></i> Preview
+          </button>
+          <label class="cursor-pointer bg-amber-100 hover:bg-amber-200 border border-amber-300 text-amber-900 font-semibold px-2.5 py-2 rounded-xl text-xs whitespace-nowrap" title="Upload your own MP3/WAV BGM">
+            <i class="fas fa-upload mr-1"></i> Own MP3
+            <input type="file" id="customBgmInput" accept=".mp3,.wav,.m4a,.ogg,audio/*" class="hidden" onchange="uploadCustomBgm(this)" />
+          </label>
+        </div>
+      </div>
+      <audio id="bgmPreviewAudio" class="hidden" loop onended="resetBgmPreviewBtn()"></audio>
     </section>
 
     <!-- Gemini Keys Info Banner -->
@@ -414,6 +460,7 @@
     let voiceGender = 'auto';
     let bgMode = 'keep';
     let captionBlurBand = 'off';
+    let bgmUploadId = '';
     let currentJobId = '';
     let pollTimer = null;
     let ytConnected = false;
@@ -494,7 +541,7 @@
 
       if (blurBand && blurBand !== 'off' && bands[blurBand]) {
         const [y, h] = bands[blurBand];
-        const fc = `[0:v]split[m][c];[c]crop=iw:trunc(ih*${h}/2)*2:0:trunc(ih*${y}/2)*2,boxblur=14:2[b];[m][b]overlay=0:trunc(H*${y}/2)*2[vout]`;
+        const fc = `[0:v]split[m][c];[c]crop=iw:max(16\\,trunc(ih*${h}/2)*2):0:trunc(ih*${y}/2)*2,gblur=sigma=15:steps=1[b];[m][b]overlay=0:trunc(H*${y}/2)*2[vout]`;
         onStatus(`Applying ${blurBand} caption blur & combining audio locally...`);
         try {
           await ff.exec([
@@ -514,14 +561,14 @@
           ]);
           blurredOk = true;
         } catch (blurErr) {
-          console.warn('Browser blur failed, falling back to direct remux:', blurErr);
+          console.warn('Browser blur failed, switching to stream copy + server blur fallback:', blurErr);
           try { await ff.deleteFile(outName); } catch (e) {}
         }
       }
 
       if (!blurredOk) {
         if (blurBand && blurBand !== 'off') {
-          onStatus('Browser blur exceeded memory for this file; combining audio cleanly without blur...');
+          onStatus('Combining audio first (server will apply caption blur next)...');
         }
         await ff.exec([
           '-i', '/in/' + file.name,
@@ -539,7 +586,79 @@
       try { await ff.deleteFile('dubbed_in.m4a'); } catch (e) {}
       try { await ff.deleteFile(outName); } catch (e) {}
 
-      return new Blob([mp4Bytes.buffer], { type: 'video/mp4' });
+      return { blob: new Blob([mp4Bytes.buffer], { type: 'video/mp4' }), blurred: blurredOk };
+    }
+
+    function updateBgmVolLabel() {
+      const val = parseFloat(document.getElementById('bgmVolumeSlider').value || '0.22');
+      document.getElementById('bgmVolLabel').innerText = `${Math.round(val * 100)}%`;
+      const aud = document.getElementById('bgmPreviewAudio');
+      if (aud && !aud.paused) aud.volume = Math.min(1, val * 2.2);
+    }
+
+    function resetBgmPreviewBtn() {
+      const btn = document.getElementById('bgmPreviewBtn');
+      if (btn) btn.innerHTML = '<i class="fas fa-play mr-1"></i> Preview';
+    }
+
+    function onBgmPresetChange() {
+      const sel = document.getElementById('bgmPresetSelect');
+      const val = sel.value;
+      if (val !== 'custom') bgmUploadId = '';
+      const aud = document.getElementById('bgmPreviewAudio');
+      if (aud && !aud.paused) { aud.pause(); resetBgmPreviewBtn(); }
+      document.getElementById('bgmPreviewBtn').disabled = (val === 'none' || val === 'custom');
+      document.getElementById('bgmStatusText').innerText = val === 'none'
+        ? 'Auto-ducks under voiceover'
+        : (val === 'custom' ? 'Using your uploaded BGM • Auto-ducks' : 'Copyright-free track ready ✓');
+    }
+
+    function toggleBgmPreview() {
+      const val = document.getElementById('bgmPresetSelect').value;
+      const aud = document.getElementById('bgmPreviewAudio');
+      const btn = document.getElementById('bgmPreviewBtn');
+      if (!val || val === 'none' || val === 'custom') return;
+      if (!aud.paused) {
+        aud.pause();
+        resetBgmPreviewBtn();
+        return;
+      }
+      const vol = parseFloat(document.getElementById('bgmVolumeSlider').value || '0.22');
+      aud.src = `/media/bgm/${encodeURIComponent(val)}`;
+      aud.volume = Math.min(1, vol * 2.2);
+      aud.play().then(() => {
+        btn.innerHTML = '<i class="fas fa-stop mr-1 text-red-600"></i> Stop';
+      }).catch(() => alert('Could not preview track.'));
+    }
+
+    async function uploadCustomBgm(input) {
+      const file = input.files[0];
+      if (!file) return;
+      const st = document.getElementById('bgmStatusText');
+      st.innerText = `Uploading ${file.name}...`;
+      try {
+        const res = await fetch('/api/bgm/upload', {
+          method: 'POST',
+          headers: { 'X-File-Name': encodeURIComponent(file.name) },
+          body: file
+        });
+        const d = await res.json();
+        if (!res.ok) throw new Error(d.detail || 'Upload failed');
+        bgmUploadId = d.bgm_upload_id;
+        const sel = document.getElementById('bgmPresetSelect');
+        let opt = sel.querySelector('option[value="custom"]');
+        if (!opt) {
+          opt = document.createElement('option');
+          opt.value = 'custom';
+          sel.prepend(opt);
+        }
+        opt.innerText = `Custom: ${d.filename} (${d.size_kb} KB)`;
+        sel.value = 'custom';
+        onBgmPresetChange();
+      } catch (err) {
+        st.innerText = 'Auto-ducks under voiceover';
+        alert(err.message || 'Could not upload custom BGM');
+      }
     }
 
     function setGender(g) {
@@ -1114,14 +1233,16 @@
           URL.revokeObjectURL(lastBlobUrl);
           lastBlobUrl = '';
         }
-        const bustUrl = `${d.download_url}?t=${Date.now()}`;
-        document.getElementById('resultVideo').src = bustUrl;
+        const rv = document.getElementById('resultVideo');
+        rv.onloadeddata = () => { if (!document.getElementById('editorPanel').classList.contains('hidden')) grabVideoFrame(); };
+        rv.src = bustUrl;
         document.getElementById('downloadLink').href = `${d.download_url}?download=1`;
         document.getElementById('downloadLink').removeAttribute('download');
         document.getElementById('downloadLink').innerHTML = '<i class="fas fa-download mr-1.5"></i> Download Dubbed MP4';
         document.getElementById('resultSize').innerText = `${d.size_mb} MB`;
         blurBoxes = [];
         cropRect = null;
+        redrawEditorCanvas();
         summary.innerText = `Updated video ready (${d.size_mb} MB) ✓`;
       } catch (err) {
         alert(err.message || 'Could not apply crop/blur');
@@ -1243,6 +1364,8 @@
       document.getElementById('resultCard').classList.add('hidden');
       document.getElementById('progressCard').classList.remove('hidden');
 
+      const bgmSel = document.getElementById('bgmPresetSelect').value;
+      const bgmVol = parseFloat(document.getElementById('bgmVolumeSlider').value || '0.22');
       const res = await fetch('/api/dub/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1254,7 +1377,10 @@
           bg_mode: bgMode,
           audio_only: uploadedAudioOnly,
           caption_blur: captionBlurBand !== 'off',
-          caption_blur_band: captionBlurBand === 'off' ? 'bottom' : captionBlurBand
+          caption_blur_band: captionBlurBand === 'off' ? 'bottom' : captionBlurBand,
+          bgm_preset: bgmSel === 'custom' ? 'none' : bgmSel,
+          bgm_volume: bgmVol,
+          bgm_upload_id: bgmSel === 'custom' ? bgmUploadId : ''
         })
       });
       const data = await res.json();
@@ -1288,24 +1414,50 @@
           lastBlobFile = null;
           try {
             if (job.audio_only && selectedSourceFile) {
-              const mp4Blob = await muxDubbedAudioLocally(
+              const muxRes = await muxDubbedAudioLocally(
                 selectedSourceFile,
                 `${job.download_url}?download=1`,
                 (m) => { document.getElementById('progressMsg').innerText = m; },
                 captionBlurBand
               );
-              if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
-              lastBlobUrl = URL.createObjectURL(mp4Blob);
-              const outMb = (mp4Blob.size / (1024 * 1024)).toFixed(2);
+              const mp4Blob = muxRes.blob;
               const outName = 'dubbed_' + selectedSourceFile.name.replace(/\.[^.]+$/, '') + '.mp4';
               lastBlobFile = new File([mp4Blob], outName, { type: 'video/mp4' });
-              document.getElementById('resultVideo').src = lastBlobUrl;
-              document.getElementById('downloadLink').href = lastBlobUrl;
-              document.getElementById('downloadLink').download = outName;
-              document.getElementById('resultSize').innerText = `${outMb} MB`;
               audioBtn.href = `${job.download_url}?download=1`;
               audioBtn.classList.remove('hidden');
-              document.getElementById('progressMsg').innerText = `Dubbed video ready! (${outMb} MB) · 100%`;
+
+              if (captionBlurBand !== 'off' && !muxRes.blurred) {
+                // Browser WASM ran out of memory for blur encoding -> run exact blur on server automatically
+                const bands = {
+                  bottom: { x: 0.0, y: 0.78, w: 1.0, h: 0.20, strength: 18 },
+                  wide: { x: 0.0, y: 0.70, w: 1.0, h: 0.28, strength: 18 },
+                  top: { x: 0.0, y: 0.02, w: 1.0, h: 0.18, strength: 18 }
+                };
+                const bandBox = bands[captionBlurBand] || bands.bottom;
+                await ensureServerMp4Attached((m) => { document.getElementById('progressMsg').innerText = m; });
+                document.getElementById('progressMsg').innerText = `Applying ${captionBlurBand} caption blur on server...`;
+                const editRes = await fetch(`/api/dub/jobs/${data.job_id}/edit`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ crop: null, blur_boxes: [bandBox] })
+                });
+                const editData = await editRes.json();
+                if (!editRes.ok) throw new Error(editData.detail || 'Server caption blur failed');
+                document.getElementById('resultVideo').src = `${editData.download_url}?t=${Date.now()}`;
+                document.getElementById('downloadLink').href = `${editData.download_url}?download=1`;
+                document.getElementById('downloadLink').removeAttribute('download');
+                document.getElementById('resultSize').innerText = `${editData.size_mb} MB`;
+                document.getElementById('progressMsg').innerText = `Blurred & dubbed video ready! (${editData.size_mb} MB) · 100%`;
+              } else {
+                if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
+                lastBlobUrl = URL.createObjectURL(mp4Blob);
+                const outMb = (mp4Blob.size / (1024 * 1024)).toFixed(2);
+                document.getElementById('resultVideo').src = lastBlobUrl;
+                document.getElementById('downloadLink').href = lastBlobUrl;
+                document.getElementById('downloadLink').download = outName;
+                document.getElementById('resultSize').innerText = `${outMb} MB`;
+                document.getElementById('progressMsg').innerText = `Dubbed video ready! (${outMb} MB) · 100%`;
+              }
             } else {
               document.getElementById('resultVideo').src = job.download_url;
               document.getElementById('downloadLink').href = `${job.download_url}?download=1`;

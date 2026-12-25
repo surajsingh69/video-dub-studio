@@ -1,9 +1,12 @@
 import base64
+import io
 import json
 import os
+import random
 import re
 import subprocess
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -219,8 +222,16 @@ def generate_youtube_packaging(
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"responseMimeType": "application/json"},
         }
-        for key in gemini_keys[:6]:
-            for g_model in ("gemini-3-flash-preview", "gemini-2.5-flash"):
+        dead_keys = set()
+        for key in gemini_keys:
+            if key in dead_keys:
+                continue
+            for g_model in (
+                "gemini-3-flash-preview",
+                "gemini-2.5-flash-lite",
+                "gemini-3.1-flash-lite-preview",
+                "gemini-flash-latest",
+            ):
                 try:
                     req = urllib.request.Request(
                         f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent",
@@ -287,6 +298,13 @@ def generate_youtube_packaging(
                         "search_queries": queries,
                         "source": "gemini+yt-package",
                     }
+                except urllib.error.HTTPError as he:
+                    if he.code in (401, 403):
+                        dead_keys.add(key)
+                        break
+                    if he.code == 429:
+                        break
+                    continue
                 except Exception:
                     continue
 
@@ -449,13 +467,18 @@ def generate_thumbnail_image(
 
     last_err = ""
     if gemini_keys:
+        dead_keys = set()
         for model in (
             "gemini-3.1-flash-image-preview",
             "gemini-2.5-flash-image",
-            "gemini-3.1-flash-lite-image",
+            "gemini-3.1-flash-image",
+            "gemini-3-pro-image-preview",
             "gemini-3-pro-image",
+            "gemini-3.1-flash-lite-image",
         ):
-            for key in gemini_keys[:6]:
+            for key in gemini_keys:
+                if key in dead_keys:
+                    continue
                 try:
                     req = urllib.request.Request(
                         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
@@ -483,13 +506,55 @@ def generate_thumbnail_image(
                         last_err = err_json.get("error", {}).get("message", f"HTTP {he.code}")
                     except Exception:
                         last_err = f"HTTP {he.code}"
+                    if he.code in (401, 403):
+                        dead_keys.add(key)
+                    elif he.code == 429:
+                        # Free-tier AI Studio keys have quota=0 on image models; skip remaining image models for this key
+                        continue
                 except Exception as exc:
                     last_err = str(exc)
+
+    # Free AI Art fallback (Pollinations) when Gemini API keys lack billing / image quota
+    try:
+        from PIL import Image
+
+        clean_prompt = (prompt or thumb_text or "dramatic cinematic storytelling scene").strip()[:420]
+        encoded = urllib.parse.quote(clean_prompt + ", vibrant dark contrast 16:9 YouTube thumbnail artwork, no text")
+        seed = random.randint(10, 99999)
+        for p_model in ("flux", "turbo"):
+            p_url = f"https://image.pollinations.ai/prompt/{encoded}?width=1280&height=780&nologo=true&model={p_model}&seed={seed}"
+            try:
+                req = urllib.request.Request(p_url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=35) as resp:
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    img_bytes = resp.read()
+                if "image" in ctype and len(img_bytes) > 8000:
+                    im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+                    # Crop bottom 10% to remove any provider badge cleanly, then center-crop/resize to 1280x720
+                    w, h = im.size
+                    crop_h = max(360, int(h * 0.90))
+                    im = im.crop((0, 0, w, crop_h)).resize((1280, 720), Image.Resampling.LANCZOS)
+                    final_jpg = out_path.with_suffix(".jpg")
+                    im.save(str(final_jpg), quality=93)
+                    warn = (
+                        "Gemini free API keys hit image quota (429/403); generated AI thumbnail via free Pollinations AI instead."
+                        if last_err
+                        else "No Gemini API key configured; generated AI thumbnail via free Pollinations AI."
+                    )
+                    return {
+                        "path": final_jpg,
+                        "source": f"pollinations:{p_model}",
+                        "warning": warn,
+                    }
+            except Exception as pexc:
+                last_err = f"{last_err} | Pollinations: {pexc}".strip(" |")
+    except Exception:
+        pass
 
     fallback_jpg = out_path.with_suffix(".jpg")
     _render_fallback_thumbnail(fallback_jpg, thumb_text, video_path=video_path, duration=duration)
     warn = (
-        f"Gemini image API quota/access limit hit ({last_err[:120]}); rendered high-contrast video-frame thumbnail instead."
+        f"Gemini & AI image fallback unavailable ({last_err[:120]}); rendered high-contrast video-frame thumbnail instead."
         if last_err
         else "No Gemini API key configured; rendered high-contrast video-frame thumbnail instead."
     )

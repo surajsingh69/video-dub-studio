@@ -3,8 +3,10 @@ import base64
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -29,10 +31,52 @@ OUTPUTS_DIR = BASE_DIR / "outputs"
 STATIC_DIR = BASE_DIR / "static"
 CACHE_DIR = BASE_DIR / "cache"
 TEMP_DIR = BASE_DIR / "temp"
+BGM_DIR = BASE_DIR / "bgm"
 KEYS_FILE = BASE_DIR / "gemini_keys.txt"
 
-for d in (UPLOADS_DIR, OUTPUTS_DIR, STATIC_DIR, CACHE_DIR, TEMP_DIR):
+for d in (UPLOADS_DIR, OUTPUTS_DIR, STATIC_DIR, CACHE_DIR, TEMP_DIR, BGM_DIR):
     d.mkdir(parents=True, exist_ok=True)
+
+BGM_RAW_BASE = "https://raw.githubusercontent.com/surajsingh69/video-dub-studio/main/bgm"
+BGM_PRESETS = [
+    {"id": "manhwa_action", "name": "Manhwa Action / Fight", "category": "Manhwa", "mood": "Tense rhythmic pulse & battles"},
+    {"id": "manhwa_dark", "name": "Manhwa Dungeon / Dark Aura", "category": "Manhwa", "mood": "Eerie dark synth atmosphere"},
+    {"id": "story_mystery", "name": "Story Mystery & Secrets", "category": "Storytelling", "mood": "Investigative muted piano"},
+    {"id": "story_sad", "name": "Emotional / Sad Flashback", "category": "Storytelling", "mood": "Soft heavy pad & distant piano"},
+    {"id": "story_twist", "name": "Plot Twist & Epic Reveal", "category": "Manhwa", "mood": "Rising piano & warm strings"},
+    {"id": "story_reflective", "name": "Emotional Storytelling / Past", "category": "Storytelling", "mood": "Nostalgic reflective piano"},
+    {"id": "story_suspense", "name": "Thriller & Creepy Suspense", "category": "Storytelling", "mood": "Dark eerie drone underscore"},
+    {"id": "story_history", "name": "Lore / Serious History", "category": "Storytelling", "mood": "Dignified slow cello & piano"},
+    {"id": "story_lofi", "name": "Chill Recap / Lo-Fi", "category": "Storytelling", "mood": "Mellow lo-fi Rhodes chords"},
+    {"id": "story_hopeful", "name": "Happy Ending / Inspiring", "category": "Storytelling", "mood": "Warm uplifting piano & strings"},
+]
+BGM_PRESET_IDS = {b["id"] for b in BGM_PRESETS}
+
+
+def resolve_bgm_path(bgm_preset: str, bgm_upload_id: str = "") -> Optional[Path]:
+    """Locate selected preset BGM MP3 (fetching lazily from GitHub if missing on cloud) or custom uploaded BGM."""
+    if bgm_upload_id:
+        matches = list(UPLOADS_DIR.glob(f"bgm_{bgm_upload_id}.*"))
+        if matches and matches[0].exists():
+            return matches[0]
+    preset = (bgm_preset or "").strip()
+    if not preset or preset in ("none", "off"):
+        return None
+    if preset not in BGM_PRESET_IDS:
+        return None
+    local_mp3 = BGM_DIR / f"{preset}.mp3"
+    if local_mp3.exists() and local_mp3.stat().st_size > 1024:
+        return local_mp3
+    try:
+        req = urllib.request.Request(f"{BGM_RAW_BASE}/{preset}.mp3", headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = resp.read()
+        if len(data) > 1024:
+            local_mp3.write_bytes(data)
+            return local_mp3
+    except Exception:
+        pass
+    return None
 
 # Keep all caches and temp files strictly on D: drive
 os.environ["TEMP"] = str(TEMP_DIR)
@@ -92,9 +136,6 @@ def get_whisper_model(force_cpu: bool = False):
 
         model_dir = CACHE_DIR / "whisper"
         model_dir.mkdir(parents=True, exist_ok=True)
-        # Default to 'tiny' on low-RAM cloud hosts (when PORT env is set), 'base' locally
-        default_size = "tiny" if os.environ.get("PORT") else "base"
-        size = os.environ.get("WHISPER_MODEL", default_size)
         has_cuda = False
         if not force_cpu:
             try:
@@ -108,6 +149,10 @@ def get_whisper_model(force_cpu: bool = False):
                 ctypes.CDLL("cublas64_12.dll")
             except OSError:
                 has_cuda = False
+
+        # Use accurate 'small' model on GPU (Kaggle/local GPU), 'base' on CPU, 'tiny' only on low-RAM CPU cloud
+        default_size = "small" if has_cuda else ("tiny" if os.environ.get("PORT") else "base")
+        size = os.environ.get("WHISPER_MODEL", default_size)
 
         device = "cuda" if has_cuda else "cpu"
         compute_type = "float16" if has_cuda else "int8"
@@ -141,6 +186,9 @@ class StartDubRequest(BaseModel):
     audio_only: bool = False
     caption_blur: bool = False
     caption_blur_band: str = "bottom"  # bottom | wide | top
+    bgm_preset: str = "none"
+    bgm_volume: float = 0.22
+    bgm_upload_id: str = ""
 
 
 def _caption_blur_filter(band: str) -> str:
@@ -152,7 +200,7 @@ def _caption_blur_filter(band: str) -> str:
     y, h = bands.get(band, (0.78, 0.20))
     return (
         f"[0:v]split[m][c];"
-        f"[c]crop=iw:trunc(ih*{h}/2)*2:0:trunc(ih*{y}/2)*2,boxblur=16:2[b];"
+        f"[c]crop=iw:max(16\\,trunc(ih*{h}/2)*2):0:trunc(ih*{y}/2)*2,gblur=sigma=18:steps=2[b];"
         f"[m][b]overlay=0:trunc(H*{y}/2)*2[vout]"
     )
 
@@ -186,54 +234,102 @@ def probe_media(path: Path) -> dict:
     }
 
 
+_NON_LATIN_LANGS = {"hi", "ur", "ta", "te", "bn", "mr", "ar", "ja", "ko"}
+
+
+def merge_close_segments(segments: List[dict]) -> List[dict]:
+    """Merge fragmented sub-sentence Whisper segments so translators see complete sentences."""
+    if len(segments) <= 1:
+        return segments
+    merged: List[dict] = [dict(segments[0])]
+    for nxt in segments[1:]:
+        prev = merged[-1]
+        gap = nxt["start"] - prev["end"]
+        comb_dur = nxt["end"] - prev["start"]
+        prev_txt = prev["text"].rstrip()
+        ends_sentence = prev_txt.endswith((".", "!", "?", "।", "。", "？", "！"))
+        if not ends_sentence and gap <= 0.22 and comb_dur <= 6.8 and (len(prev_txt) + len(nxt["text"])) <= 180:
+            prev["end"] = nxt["end"]
+            prev["text"] = f"{prev_txt} {nxt['text'].lstrip()}".strip()
+        else:
+            merged.append(dict(nxt))
+    return merged
+
+
+def _needs_retranslation(orig: str, translated: str, target_lang: str) -> bool:
+    orig_s = orig.strip()
+    tr_s = translated.strip()
+    if not tr_s:
+        return True
+    if target_lang != "en" and len(orig_s) >= 8 and tr_s.lower() == orig_s.lower():
+        return True
+    if target_lang in _NON_LATIN_LANGS and len(orig_s) >= 12:
+        latin_chars = sum(1 for ch in tr_s if "a" <= ch.lower() <= "z")
+        alpha_chars = sum(1 for ch in tr_s if ch.isalpha())
+        if alpha_chars >= 8 and (latin_chars / alpha_chars) > 0.72:
+            return True
+    return False
+
+
 def translate_segments_batch(segments: List[dict], target_lang: str, keys: List[str]) -> List[str]:
-    """Translate timed speech segments in parallel batches using Gemini or Google Translate fallback."""
+    """Translate timed speech segments with context preservation and automatic verification retry."""
     lang_name = LANG_CONFIG.get(target_lang, {}).get("name", "Hindi")
     texts = [s["text"].strip() for s in segments]
     if not texts:
         return []
 
-    def _google_translate_one(t: str) -> str:
-        for attempt in range(2):
+    def _google_translate_one(t: str, sl: str = "auto") -> str:
+        for attempt in range(3):
             try:
-                qs = urllib.parse.urlencode({"client": "gtx", "sl": "auto", "tl": target_lang, "dt": "t", "q": t})
+                src_lang = sl if attempt == 0 else ("en" if sl == "auto" and target_lang != "en" else sl)
+                qs = urllib.parse.urlencode({"client": "gtx", "sl": src_lang, "tl": target_lang, "dt": "t", "q": t})
                 req = urllib.request.Request(
                     f"https://translate.googleapis.com/translate_a/single?{qs}",
                     headers={"User-Agent": "Mozilla/5.0"},
                 )
-                with urllib.request.urlopen(req, timeout=12) as resp:
+                with urllib.request.urlopen(req, timeout=14) as resp:
                     arr = json.loads(resp.read().decode("utf-8"))
                 translated = "".join(c[0] for c in arr[0] if c and c[0]).strip()
                 if translated:
                     return translated
             except Exception:
-                if attempt == 0:
-                    time.sleep(0.3)
+                time.sleep(0.35 * (attempt + 1))
         return t
 
     def _google_translate_chunk(chunk: List[str]) -> List[str]:
-        with ThreadPoolExecutor(max_workers=10) as gpool:
+        with ThreadPoolExecutor(max_workers=5) as gpool:
             return list(gpool.map(_google_translate_one, chunk))
 
-    batch_size = 50
+    batch_size = 20
     chunks = [texts[i : i + batch_size] for i in range(0, len(texts), batch_size)]
+    dead_keys: set = set()
 
     def _translate_one_batch(batch_idx: int, chunk: List[str]) -> List[str]:
         if keys:
+            indexed = {str(i): txt for i, txt in enumerate(chunk)}
             prompt = (
-                f"Translate EVERY line completely and naturally into spoken {lang_name} suitable for video dubbing. "
-                f"Never leave any line untranslated in the source language unless it is strictly a person's name. "
-                f"Keep roughly similar speaking length, preserve emotion, and return ONLY a JSON array of {len(chunk)} strings in exact order:\n"
-                + json.dumps(chunk, ensure_ascii=False)
+                f"You are an expert dubbing translator for storytelling and manhwa narration videos. "
+                f"Translate EVERY numbered line clearly, accurately, and naturally into spoken {lang_name}. "
+                f"Use neighboring lines for story context, fix obvious speech-recognition typos if clear, "
+                f"and NEVER leave English phrases untranslated except proper character names or established RPG ranks (like S-Rank). "
+                f"Return ONLY a JSON object mapping each string index \"0\"..\"{len(chunk) - 1}\" to its translated string:\n"
+                + json.dumps(indexed, ensure_ascii=False)
             )
             body = {
                 "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"responseMimeType": "application/json"},
+                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
             }
             n_keys = len(keys)
-            for offset in range(min(n_keys, 5)):
+            for offset in range(n_keys):
                 key = keys[(batch_idx + offset) % n_keys]
-                for g_model in ("gemini-3-flash-preview", "gemini-2.5-flash"):
+                if key in dead_keys:
+                    continue
+                for g_model in (
+                    "gemini-3-flash-preview",
+                    "gemini-2.5-flash-lite",
+                    "gemini-3.1-flash-lite-preview",
+                    "gemini-flash-latest",
+                ):
                     try:
                         req = urllib.request.Request(
                             f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent",
@@ -246,25 +342,51 @@ def translate_segments_batch(segments: List[dict], target_lang: str, keys: List[
                         if raw_txt.startswith("```"):
                             raw_txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_txt, flags=re.DOTALL).strip()
                         parsed = json.loads(raw_txt)
-                        if isinstance(parsed, list) and len(parsed) == len(chunk):
+                        if isinstance(parsed, dict):
+                            out = [str(parsed.get(str(i), "")).strip() for i in range(len(chunk))]
+                            if all(out):
+                                return out
+                        elif isinstance(parsed, list) and len(parsed) == len(chunk):
                             return [str(x).strip() or orig for x, orig in zip(parsed, chunk)]
+                    except urllib.error.HTTPError as he:
+                        if he.code in (401, 403):
+                            dead_keys.add(key)
+                            break
+                        if he.code == 429:
+                            break
+                        continue
                     except Exception:
                         continue
         return _google_translate_chunk(chunk)
 
     if len(chunks) == 1:
-        return _translate_one_batch(0, chunks[0])
+        results = _translate_one_batch(0, chunks[0])
+    else:
+        batch_results: Dict[int, List[str]] = {}
+        with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
+            futs = {pool.submit(_translate_one_batch, i, ch): i for i, ch in enumerate(chunks)}
+            for fut in as_completed(futs):
+                b_idx = futs[fut]
+                batch_results[b_idx] = fut.result()
 
-    batch_results: Dict[int, List[str]] = {}
-    with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
-        futs = {pool.submit(_translate_one_batch, i, ch): i for i, ch in enumerate(chunks)}
-        for fut in as_completed(futs):
-            b_idx = futs[fut]
-            batch_results[b_idx] = fut.result()
+        results = []
+        for i in range(len(chunks)):
+            results.extend(batch_results[i])
 
-    results: List[str] = []
-    for i in range(len(chunks)):
-        results.extend(batch_results[i])
+    # Verify every line was genuinely translated; retry any missed/untranslated lines
+    missed_indices = [
+        idx for idx, (orig, tr) in enumerate(zip(texts, results))
+        if _needs_retranslation(orig, tr, target_lang)
+    ]
+    if missed_indices:
+        missed_chunk = [texts[idx] for idx in missed_indices]
+        retried = _translate_one_batch(99, missed_chunk)
+        for idx, cand in zip(missed_indices, retried):
+            if not _needs_retranslation(texts[idx], cand, target_lang):
+                results[idx] = cand
+            else:
+                results[idx] = _google_translate_one(texts[idx], sl="en")
+
     return results
 
 
@@ -571,8 +693,8 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
         def _run_transcribe(mdl, vad: bool):
             raw_s, _ = mdl.transcribe(
                 whisper_input,
-                beam_size=1,
-                best_of=1,
+                beam_size=3,
+                best_of=2,
                 vad_filter=vad,
                 vad_parameters={
                     "threshold": 0.25,
@@ -602,6 +724,7 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
         if not segments:
             raise RuntimeError("No spoken dialogue was detected in this video.")
 
+        segments = merge_close_segments(segments)
         assign_segment_genders(src_wav_16k, segments, req.voice_gender)
 
         job.update({"progress": 48, "message": f"Translating {len(segments)} spoken line(s)..."})
@@ -692,9 +815,60 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
 
         final_audio = work_dir / "final_audio.wav"
         norm_af = "loudnorm=I=-14:TP=-1.5:LRA=11" if duration <= 180 else "alimiter=limit=0.95,volume=1.15"
-        if req.bg_mode == "keep":
+        bgm_path = resolve_bgm_path(req.bgm_preset, req.bgm_upload_id)
+        bgm_vol = max(0.05, min(0.55, float(req.bgm_volume or 0.22)))
+        need_duck = (req.bg_mode == "keep") or (bgm_path is not None)
+
+        if need_duck:
             duck_mask = work_dir / "duck_mask.wav"
             write_duck_mask_wav(duck_mask, max(total_frames, cursor_frames), duck_intervals, sr=sr)
+
+        if bgm_path and req.bg_mode == "keep":
+            orig_vol = 0.08  # Lower original BG softly when custom storytelling BGM is active
+            bgm_fc = (
+                f"[0:a]aformat=sample_rates=48000:channel_layouts=stereo,"
+                f"stereotools=mlev=0.02,"
+                f"equalizer=f=350:t=q:w=1.0:g=-6,equalizer=f=1000:t=q:w=0.7:g=-10,equalizer=f=2400:t=q:w=0.8:g=-12,"
+                f"lowpass=f=3800,highpass=f=90,volume={orig_vol:.3f},"
+                f"apad=whole_dur={duration:.3f},atrim=0:{duration:.3f}[bg];"
+                f"[1:a]aformat=sample_rates=48000:channel_layouts=stereo[vo_mix];"
+                f"[2:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=0:{duration:.3f},asplit=2[sc_bg][sc_bgm];"
+                f"[3:a]aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=60,volume={bgm_vol:.3f},atrim=0:{duration:.3f}[bgm_raw];"
+                "[bg][sc_bg]sidechaincompress=threshold=0.01:ratio=20:attack=15:release=250[bg_d];"
+                "[bgm_raw][sc_bgm]sidechaincompress=threshold=0.015:ratio=6:attack=35:release=450[bgm_d];"
+                f"[bg_d][bgm_d][vo_mix]amix=inputs=3:duration=first:normalize=0,{norm_af}[aout]"
+            )
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-i", str(src_path), "-i", str(voice_track), "-i", str(duck_mask),
+                    "-stream_loop", "-1", "-i", str(bgm_path),
+                    "-filter_complex", bgm_fc, "-map", "[aout]",
+                    "-ar", "48000", "-ac", "2", str(final_audio),
+                ],
+                check=True,
+                timeout=ff_timeout,
+            )
+        elif bgm_path:
+            bgm_fc = (
+                f"[0:a]aformat=sample_rates=48000:channel_layouts=stereo[vo_mix];"
+                f"[1:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=0:{duration:.3f}[sc];"
+                f"[2:a]aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=60,volume={bgm_vol:.3f},atrim=0:{duration:.3f}[bgm_raw];"
+                "[bgm_raw][sc]sidechaincompress=threshold=0.015:ratio=6:attack=35:release=450[bgm_d];"
+                f"[bgm_d][vo_mix]amix=inputs=2:duration=first:normalize=0,{norm_af}[aout]"
+            )
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-i", str(voice_track), "-i", str(duck_mask),
+                    "-stream_loop", "-1", "-i", str(bgm_path),
+                    "-filter_complex", bgm_fc, "-map", "[aout]",
+                    "-ar", "48000", "-ac", "2", str(final_audio),
+                ],
+                check=True,
+                timeout=ff_timeout,
+            )
+        elif req.bg_mode == "keep":
             # Strip center vocals, scoop vocal-presence band, and gate-duck all speech spans so original voices don't leak
             bg_filter = (
                 f"[0:a]aformat=sample_rates=48000:channel_layouts=stereo,"
@@ -932,6 +1106,41 @@ async def upload_finish(request: Request):
     return _finalize_uploaded_file(upload_id, info["filename"], dest)
 
 
+@app.get("/api/bgm/list")
+async def list_bgm_presets():
+    return {"presets": BGM_PRESETS}
+
+
+@app.post("/api/bgm/upload")
+async def upload_custom_bgm(request: Request):
+    raw_name = request.headers.get("X-File-Name", "custom_bgm.mp3")
+    safe_ext = Path(urllib.parse.unquote(raw_name)).suffix.lower()
+    if safe_ext not in (".mp3", ".wav", ".m4a", ".ogg", ".aac"):
+        safe_ext = ".mp3"
+    data = await request.body()
+    if not data or len(data) < 512:
+        raise HTTPException(status_code=400, detail="Empty audio file.")
+    if len(data) > 40 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="BGM file must be under 40 MB.")
+    bgm_uid = uuid.uuid4().hex[:10]
+    dest = UPLOADS_DIR / f"bgm_{bgm_uid}{safe_ext}"
+    dest.write_bytes(data)
+    return {
+        "bgm_upload_id": bgm_uid,
+        "filename": Path(urllib.parse.unquote(raw_name)).name,
+        "size_kb": round(len(data) / 1024, 1),
+    }
+
+
+@app.get("/media/bgm/{preset_id}")
+async def stream_bgm_preset(preset_id: str):
+    safe_id = Path(preset_id).stem
+    path = resolve_bgm_path(safe_id)
+    if not path or not path.exists():
+        raise HTTPException(status_code=404, detail="BGM track not found")
+    return FileResponse(path=str(path), media_type="audio/mpeg", headers={"Accept-Ranges": "bytes"})
+
+
 @app.post("/api/dub/local")
 async def load_local_video(request: Request):
     """Instant 0-second load for local video files on disk without browser upload."""
@@ -1088,19 +1297,17 @@ def _apply_video_edit_sync(in_path: Path, out_path: Path, req: VideoEditRequest)
     cur = "0:v"
 
     for idx, b in enumerate(req.blur_boxes[:12]):
-        bx = max(0, min(vw - 4, int(round(max(0.0, min(1.0, b.x)) * vw)) // 2 * 2))
-        by = max(0, min(vh - 4, int(round(max(0.0, min(1.0, b.y)) * vh)) // 2 * 2))
+        bx = max(0, min(vw - 8, int(round(max(0.0, min(1.0, b.x)) * vw)) // 2 * 2))
+        by = max(0, min(vh - 8, int(round(max(0.0, min(1.0, b.y)) * vh)) // 2 * 2))
         bw = max(8, min(vw - bx, int(round(max(0.01, min(1.0, b.w)) * vw)) // 2 * 2))
         bh = max(8, min(vh - by, int(round(max(0.01, min(1.0, b.h)) * vh)) // 2 * 2))
-        rad = max(4, min(40, int(b.strength or 18)))
-        # boxblur luma/chroma radius must be <= min(bw, bh) // 2
-        safe_rad = max(1, min(rad, (min(bw, bh) // 2) - 1))
+        sigma = max(4, min(40, int(b.strength or 18)))
         m_lbl = f"m{idx}"
         c_lbl = f"c{idx}"
         b_lbl = f"b{idx}"
         out_lbl = f"v{idx}"
         filters.append(f"[{cur}]split[{m_lbl}][{c_lbl}]")
-        filters.append(f"[{c_lbl}]crop={bw}:{bh}:{bx}:{by},boxblur={safe_rad}:2[{b_lbl}]")
+        filters.append(f"[{c_lbl}]crop={bw}:{bh}:{bx}:{by},gblur=sigma={sigma}:steps=2[{b_lbl}]")
         filters.append(f"[{m_lbl}][{b_lbl}]overlay={bx}:{by}[{out_lbl}]")
         cur = out_lbl
 
