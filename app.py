@@ -1599,7 +1599,7 @@ def _run_ffmpeg_with_progress(
     pct_end: int = 99,
 ) -> None:
     """Run FFmpeg with -progress pipe:1 so the UI displays live encode percentage."""
-    if not job or duration <= 0:
+    if job is None or duration <= 0:
         subprocess.run(cmd, check=True, timeout=timeout_s)
         return
     p_cmd = cmd[:-1] + ["-progress", "pipe:1", "-nostats", cmd[-1]]
