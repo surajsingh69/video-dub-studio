@@ -94,6 +94,7 @@ JOBS: Dict[str, dict] = {}
 UPLOADS_META: Dict[str, str] = {}
 UPLOADS_PATHS: Dict[str, Path] = {}
 _WHISPER_MODEL = None
+_WHISPER_IS_CUDA = False
 
 LANG_CONFIG = {
     "hi": {"name": "Hindi", "male": "hi-IN-MadhurNeural", "female": "hi-IN-SwaraNeural"},
@@ -128,7 +129,7 @@ def get_gemini_keys() -> List[str]:
 
 
 def get_whisper_model(force_cpu: bool = False):
-    global _WHISPER_MODEL
+    global _WHISPER_MODEL, _WHISPER_IS_CUDA
     if force_cpu:
         _WHISPER_MODEL = None
     if _WHISPER_MODEL is None:
@@ -151,13 +152,14 @@ def get_whisper_model(force_cpu: bool = False):
             except OSError:
                 has_cuda = False
 
-        # Use accurate 'small' model on GPU (Kaggle/local GPU), 'base' on CPU, 'tiny' only on low-RAM CPU cloud
+        # Use accurate 'small' model on GPU (Kaggle/local GPU), 'base' locally, 'tiny' on CPU cloud if unset
         default_size = "small" if has_cuda else ("tiny" if os.environ.get("PORT") else "base")
         size = os.environ.get("WHISPER_MODEL", default_size)
 
         device = "cuda" if has_cuda else "cpu"
         compute_type = "float16" if has_cuda else "int8"
         cpu_threads = max(4, os.cpu_count() or 4)
+        _WHISPER_IS_CUDA = has_cuda
         try:
             _WHISPER_MODEL = WhisperModel(
                 size,
@@ -167,6 +169,7 @@ def get_whisper_model(force_cpu: bool = False):
                 download_root=str(model_dir),
             )
         except Exception:
+            _WHISPER_IS_CUDA = False
             _WHISPER_MODEL = WhisperModel(
                 "tiny",
                 device="cpu",
@@ -361,7 +364,7 @@ def translate_segments_batch(segments: List[dict], target_lang: str, keys: List[
         emos = [_infer_line_emotion(t, tr, segments[orig_i]) for (orig_i, t), tr in zip(chunk_items, trs)]
         return trs, emos
 
-    batch_size = 20
+    batch_size = 30
     indexed_texts = list(enumerate(texts))
     chunks = [indexed_texts[i : i + batch_size] for i in range(0, len(indexed_texts), batch_size)]
     dead_keys: set = set()
@@ -444,7 +447,7 @@ def translate_segments_batch(segments: List[dict], target_lang: str, keys: List[
         results, emotions = _translate_one_batch(0, chunks[0])
     else:
         batch_results: Dict[int, tuple] = {}
-        with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
+        with ThreadPoolExecutor(max_workers=min(8, len(chunks))) as pool:
             futs = {pool.submit(_translate_one_batch, i, ch): i for i, ch in enumerate(chunks)}
             for fut in as_completed(futs):
                 b_idx = futs[fut]
@@ -725,6 +728,7 @@ def tts_edge_segment(
     subprocess.run(
         [
             "ffmpeg", "-y", "-v", "error",
+            "-threads", "1",
             "-i", str(tmp_mp3),
             "-af", af_chain,
             "-ar", "48000", "-ac", "2",
@@ -957,10 +961,11 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
             whisper_input = str(src_wav_16k)
 
         def _run_transcribe(mdl, vad: bool):
+            beam = 2 if _WHISPER_IS_CUDA else 1
             raw_s, _ = mdl.transcribe(
                 whisper_input,
-                beam_size=3,
-                best_of=2,
+                beam_size=beam,
+                best_of=1,
                 vad_filter=vad,
                 vad_parameters={
                     "threshold": 0.25,
@@ -973,7 +978,20 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
                 log_prob_threshold=-1.5,
                 compression_ratio_threshold=2.6,
             )
-            return [{"start": float(s.start), "end": float(s.end), "text": s.text.strip()} for s in raw_s if s.text.strip()]
+            out_segs = []
+            last_ui_t = 0.0
+            for s in raw_s:
+                txt = s.text.strip()
+                if txt:
+                    out_segs.append({"start": float(s.start), "end": float(s.end), "text": txt})
+                now_t = time.time()
+                if now_t - last_ui_t >= 1.0:
+                    last_ui_t = now_t
+                    pct = 32 + min(15, int((float(s.end) / max(1.0, duration)) * 15))
+                    cur_m, cur_s = divmod(int(s.end), 60)
+                    tot_m, tot_s = divmod(int(duration), 60)
+                    job.update({"progress": pct, "message": f"Listening to speech ({cur_m}:{cur_s:02d} / {tot_m}:{tot_s:02d})..."})
+            return out_segs
 
         try:
             segments = _run_transcribe(model, vad=True)
@@ -1000,8 +1018,9 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
             seg["translated"] = tr
         job["segments"] = segments[:15]
 
-        # Stage 3: Making the new voice (parallelized 12x for fast long-video rendering)
-        job.update({"stage": 3, "progress": 55, "message": "Making the new dubbed voice (12x parallel)..."})
+        # Stage 3: Making the new voice (24x parallel for fast long-video rendering)
+        voice_workers = 12 if (req.voice_engine == "gemini" and keys) else 24
+        job.update({"stage": 3, "progress": 55, "message": f"Making the new dubbed voice ({voice_workers}x parallel)..."})
         key_idx_ref = [0]
         dead_tts_keys: set = set()
         tts_key_lock = threading.Lock()
@@ -1038,14 +1057,14 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
                 tempo = min(1.42, seg_dur / slot)
                 fitted = work_dir / f"seg_{idx:03d}_fit.wav"
                 subprocess.run(
-                    ["ffmpeg", "-y", "-v", "error", "-i", str(seg_wav), "-af", f"atempo={tempo:.3f}", "-ar", "48000", "-ac", "2", str(fitted)],
+                    ["ffmpeg", "-y", "-v", "error", "-threads", "1", "-i", str(seg_wav), "-af", f"atempo={tempo:.3f}", "-ar", "48000", "-ac", "2", str(fitted)],
                     check=True,
                 )
                 seg_wav = fitted
             return idx, seg["start"], seg_wav
 
         done_cnt = 0
-        with ThreadPoolExecutor(max_workers=12) as pool:
+        with ThreadPoolExecutor(max_workers=voice_workers) as pool:
             futs = [pool.submit(_synth_one, i, s) for i, s in enumerate(segments)]
             for fut in as_completed(futs):
                 i, st, sw = fut.result()

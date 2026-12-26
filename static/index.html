@@ -189,7 +189,7 @@
           <button type="button" id="blurWideBtn" onclick="setCaptionBlur('wide')" class="btn-choice flex-1 py-2 rounded-xl text-xs">Wide</button>
           <button type="button" id="blurTopBtn" onclick="setCaptionBlur('top')" class="btn-choice flex-1 py-2 rounded-xl text-xs">Top</button>
         </div>
-        <p id="blurHint" class="hidden text-[11px] text-amber-700">Applies blur to the final video automatically (falls back to server blur for long HD videos).</p>
+        <p id="blurHint" class="hidden text-[11px] text-amber-700">Tip: Blurring re-encodes every video frame (~2–4 min/hr on GPU, slower on CPU). Keep <strong>Off</strong> for 3-second instant remux!</p>
       </div>
     </section>
 
@@ -1197,7 +1197,7 @@
       for (let off = 0; off < totalSize; off += chunkSize) offsets.push(off);
 
       let nextIdx = 0;
-      const workers = Array.from({ length: Math.min(3, offsets.length) }, async () => {
+      const workers = Array.from({ length: Math.min(6, offsets.length) }, async () => {
         while (nextIdx < offsets.length) {
           const off = offsets[nextIdx++];
           const slice = uploadBlob.slice(off, Math.min(totalSize, off + chunkSize));
