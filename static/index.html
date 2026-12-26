@@ -540,8 +540,8 @@
       });
     }
 
-    async function muxDubbedAudioLocally(file, audioUrl, onStatus, blurBand) {
-      onStatus('Downloading dubbed audio & combining with your video locally...');
+    async function muxDubbedAudioLocally(file, audioUrl, onStatus) {
+      onStatus('Combining dubbed audio with your video cleanly (2–5s)...');
       const resp = await fetch(audioUrl);
       if (!resp.ok) throw new Error('Could not download dubbed audio');
       const audioBuf = new Uint8Array(await resp.arrayBuffer());
@@ -551,57 +551,22 @@
       await ff.writeFile('dubbed_in.m4a', audioBuf);
 
       const outName = 'dubbed_out.mp4';
-      const bands = { bottom: [0.78, 0.20], wide: [0.70, 0.28], top: [0.02, 0.18] };
-      let blurredOk = false;
-
-      if (blurBand && blurBand !== 'off' && bands[blurBand]) {
-        const [y, h] = bands[blurBand];
-        const fc = `[0:v]split[m][c];[c]crop=iw:max(16\\,trunc(ih*${h}/2)*2):0:trunc(ih*${y}/2)*2,gblur=sigma=15:steps=1[b];[m][b]overlay=0:trunc(H*${y}/2)*2[vout]`;
-        onStatus(`Applying ${blurBand} caption blur & combining audio locally...`);
-        try {
-          await ff.exec([
-            '-i', '/in/' + file.name,
-            '-i', 'dubbed_in.m4a',
-            '-filter_complex', fc,
-            '-map', '[vout]',
-            '-map', '1:a:0',
-            '-c:v', 'libx264',
-            '-preset', 'ultrafast',
-            '-crf', '24',
-            '-pix_fmt', 'yuv420p',
-            '-c:a', 'copy',
-            '-movflags', '+faststart',
-            '-shortest',
-            outName
-          ]);
-          blurredOk = true;
-        } catch (blurErr) {
-          console.warn('Browser blur failed, switching to stream copy + server blur fallback:', blurErr);
-          try { await ff.deleteFile(outName); } catch (e) {}
-        }
-      }
-
-      if (!blurredOk) {
-        if (blurBand && blurBand !== 'off') {
-          onStatus('Combining audio first (server will apply caption blur next)...');
-        }
-        await ff.exec([
-          '-i', '/in/' + file.name,
-          '-i', 'dubbed_in.m4a',
-          '-map', '0:v:0',
-          '-map', '1:a:0',
-          '-c', 'copy',
-          '-movflags', '+faststart',
-          '-shortest',
-          outName
-        ]);
-      }
+      await ff.exec([
+        '-i', '/in/' + file.name,
+        '-i', 'dubbed_in.m4a',
+        '-map', '0:v:0',
+        '-map', '1:a:0',
+        '-c', 'copy',
+        '-movflags', '+faststart',
+        '-shortest',
+        outName
+      ]);
 
       const mp4Bytes = await ff.readFile(outName);
       try { await ff.deleteFile('dubbed_in.m4a'); } catch (e) {}
       try { await ff.deleteFile(outName); } catch (e) {}
 
-      return { blob: new Blob([mp4Bytes.buffer], { type: 'video/mp4' }), blurred: blurredOk };
+      return { blob: new Blob([mp4Bytes.buffer], { type: 'video/mp4' }), blurred: false };
     }
 
     function updateBgmVolLabel() {
@@ -1287,12 +1252,26 @@
       btn.innerHTML = '<i class="fas fa-spinner fa-spin mr-1"></i> Applying...';
       try {
         await ensureServerMp4Attached((msg) => { summary.innerText = msg; });
-        summary.innerText = 'Rendering cropped/blurred video on server...';
-        const res = await fetch(`/api/dub/jobs/${currentJobId}/edit`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ crop: cropRect, blur_boxes: blurBoxes })
-        });
+        summary.innerText = 'Applying fast multi-core blur/crop on server...';
+        let editPoll = setInterval(async () => {
+          try {
+            const er = await fetch(`/api/dub/jobs/${currentJobId}`);
+            if (er.ok) {
+              const ej = await er.json();
+              if (ej.edit_message) summary.innerText = ej.edit_message;
+            }
+          } catch (e) {}
+        }, 1200);
+        let res;
+        try {
+          res = await fetch(`/api/dub/jobs/${currentJobId}/edit`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ crop: cropRect, blur_boxes: blurBoxes })
+          });
+        } finally {
+          clearInterval(editPoll);
+        }
         const d = await res.json();
         if (!res.ok) throw new Error(d.detail || 'Edit failed');
 
@@ -1485,8 +1464,7 @@
               const muxRes = await muxDubbedAudioLocally(
                 selectedSourceFile,
                 `${job.download_url}?download=1`,
-                (m) => { document.getElementById('progressMsg').innerText = m; },
-                captionBlurBand
+                (m) => { document.getElementById('progressMsg').innerText = m; }
               );
               const mp4Blob = muxRes.blob;
               const outName = 'dubbed_' + selectedSourceFile.name.replace(/\.[^.]+$/, '') + '.mp4';
@@ -1494,21 +1472,36 @@
               audioBtn.href = `${job.download_url}?download=1`;
               audioBtn.classList.remove('hidden');
 
-              if (captionBlurBand !== 'off' && !muxRes.blurred) {
-                // Browser WASM ran out of memory for blur encoding -> run exact blur on server automatically
+              if (captionBlurBand !== 'off') {
+                // Fast multi-core native server blur (30x faster than single-threaded browser WASM) with live % progress
                 const bands = {
-                  bottom: { x: 0.0, y: 0.78, w: 1.0, h: 0.20, strength: 18 },
-                  wide: { x: 0.0, y: 0.70, w: 1.0, h: 0.28, strength: 18 },
-                  top: { x: 0.0, y: 0.02, w: 1.0, h: 0.18, strength: 18 }
+                  bottom: { x: 0.0, y: 0.78, w: 1.0, h: 0.20, strength: 16 },
+                  wide: { x: 0.0, y: 0.70, w: 1.0, h: 0.28, strength: 16 },
+                  top: { x: 0.0, y: 0.02, w: 1.0, h: 0.18, strength: 16 }
                 };
                 const bandBox = bands[captionBlurBand] || bands.bottom;
                 await ensureServerMp4Attached((m) => { document.getElementById('progressMsg').innerText = m; });
-                document.getElementById('progressMsg').innerText = `Applying ${captionBlurBand} caption blur on server...`;
-                const editRes = await fetch(`/api/dub/jobs/${data.job_id}/edit`, {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ crop: null, blur_boxes: [bandBox] })
-                });
+                document.getElementById('progressMsg').innerText = `Applying fast ${captionBlurBand} caption blur on server...`;
+                let blurPoll = setInterval(async () => {
+                  try {
+                    const br = await fetch(`/api/dub/jobs/${data.job_id}`);
+                    if (br.ok) {
+                      const bj = await br.json();
+                      if (bj.edit_message) document.getElementById('progressMsg').innerText = bj.edit_message;
+                      if (bj.edit_progress) document.getElementById('progressBar').style.width = `${bj.edit_progress}%`;
+                    }
+                  } catch (e) {}
+                }, 1200);
+                let editRes;
+                try {
+                  editRes = await fetch(`/api/dub/jobs/${data.job_id}/edit`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ crop: null, blur_boxes: [bandBox] })
+                  });
+                } finally {
+                  clearInterval(blurPoll);
+                }
                 const editData = await editRes.json();
                 if (!editRes.ok) throw new Error(editData.detail || 'Server caption blur failed');
                 document.getElementById('resultVideo').src = `${editData.download_url}?t=${Date.now()}`;

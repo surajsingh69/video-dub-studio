@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -192,6 +193,34 @@ class StartDubRequest(BaseModel):
     expressive_dub: bool = True  # Voice-artist emotion & speaker frequency matching
 
 
+_FAST_VENC_ARGS: Optional[List[str]] = None
+
+
+def _get_fast_video_enc_args() -> List[str]:
+    """Use NVENC GPU encoder when available on Kaggle/local NVIDIA GPUs, else multi-core ultrafast libx264."""
+    global _FAST_VENC_ARGS
+    if _FAST_VENC_ARGS is not None:
+        return list(_FAST_VENC_ARGS)
+    try:
+        enc_out = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=6).stdout
+        if "h264_nvenc" in enc_out:
+            test = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.1",
+                    "-c:v", "h264_nvenc", "-preset", "p1", "-f", "null", "-",
+                ],
+                capture_output=True,
+                timeout=8,
+            )
+            if test.returncode == 0:
+                _FAST_VENC_ARGS = ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "24", "-pix_fmt", "yuv420p"]
+                return list(_FAST_VENC_ARGS)
+    except Exception:
+        pass
+    _FAST_VENC_ARGS = ["-c:v", "libx264", "-preset", "ultrafast", "-threads", "0", "-crf", "23", "-pix_fmt", "yuv420p"]
+    return list(_FAST_VENC_ARGS)
+
+
 def _caption_blur_filter(band: str) -> str:
     bands = {
         "bottom": (0.78, 0.20),
@@ -201,7 +230,7 @@ def _caption_blur_filter(band: str) -> str:
     y, h = bands.get(band, (0.78, 0.20))
     return (
         f"[0:v]split[m][c];"
-        f"[c]crop=iw:max(16\\,trunc(ih*{h}/2)*2):0:trunc(ih*{y}/2)*2,gblur=sigma=18:steps=2[b];"
+        f"[c]crop=iw:max(16\\,trunc(ih*{h}/2)*2):0:trunc(ih*{y}/2)*2,avgblur=sizeX=16:sizeY=12[b];"
         f"[m][b]overlay=0:trunc(H*{y}/2)*2[vout]"
     )
 
@@ -516,8 +545,12 @@ def tts_gemini_segment(
     out_wav: Path,
     seg: Optional[dict] = None,
     expressive: bool = True,
+    dead_keys: Optional[set] = None,
+    key_lock: Optional[threading.Lock] = None,
 ) -> bool:
     if not keys:
+        return False
+    if dead_keys is not None and len(dead_keys) >= len(keys):
         return False
     emo = (seg or {}).get("emotion", "neutral")
     if gender == "female":
@@ -554,39 +587,63 @@ def tts_gemini_segment(
     }
 
     af_chain = _voice_artist_af(seg, base_sr=24000, shift_pitch=expressive, expressive=expressive)
-    for offset in range(len(keys)):
-        k = keys[(key_idx_ref[0] + offset) % len(keys)]
-        for model in ("gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts"):
-            try:
-                req = urllib.request.Request(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                    data=json.dumps(body).encode("utf-8"),
-                    headers={"Content-Type": "application/json", "x-goog-api-key": k},
+    tried = 0
+    n_keys = len(keys)
+    start_idx = key_idx_ref[0]
+    for offset in range(n_keys):
+        if tried >= 3:
+            # Avoid burning minutes retrying dead keys on one segment; fall back fast to Edge Neural
+            break
+        k = keys[(start_idx + offset) % n_keys]
+        if dead_keys is not None and k in dead_keys:
+            continue
+        tried += 1
+        try:
+            req = urllib.request.Request(
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent",
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json", "x-goog-api-key": k},
+            )
+            with urllib.request.urlopen(req, timeout=14) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            pcm = b""
+            for part in data["candidates"][0]["content"]["parts"]:
+                if part.get("inlineData") and part["inlineData"].get("data"):
+                    pcm = base64.b64decode(part["inlineData"]["data"])
+                    break
+            if pcm:
+                if key_lock:
+                    with key_lock:
+                        key_idx_ref[0] = (start_idx + offset + 1) % n_keys
+                else:
+                    key_idx_ref[0] = (start_idx + offset + 1) % n_keys
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-v", "error",
+                        "-f", "s16le", "-ar", "24000", "-ac", "1", "-i", "pipe:0",
+                        "-af", af_chain,
+                        "-ar", "48000", "-ac", "2",
+                        str(out_wav),
+                    ],
+                    input=pcm,
+                    check=True,
+                    timeout=25,
                 )
-                with urllib.request.urlopen(req, timeout=45) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                pcm = b""
-                for part in data["candidates"][0]["content"]["parts"]:
-                    if part.get("inlineData") and part["inlineData"].get("data"):
-                        pcm = base64.b64decode(part["inlineData"]["data"])
-                        break
-                if pcm:
-                    key_idx_ref[0] = (key_idx_ref[0] + offset + 1) % len(keys)
-                    subprocess.run(
-                        [
-                            "ffmpeg", "-y", "-v", "error",
-                            "-f", "s16le", "-ar", "24000", "-ac", "1", "-i", "pipe:0",
-                            "-af", af_chain,
-                            "-ar", "48000", "-ac", "2",
-                            str(out_wav),
-                        ],
-                        input=pcm,
-                        check=True,
-                        timeout=25,
-                    )
-                    return out_wav.exists() and out_wav.stat().st_size > 100
-            except Exception:
-                continue
+                return out_wav.exists() and out_wav.stat().st_size > 100
+        except urllib.error.HTTPError as he:
+            if dead_keys is not None and he.code in (400, 401, 403, 404, 429):
+                if key_lock:
+                    with key_lock:
+                        dead_keys.add(k)
+                else:
+                    dead_keys.add(k)
+        except Exception:
+            if dead_keys is not None:
+                if key_lock:
+                    with key_lock:
+                        dead_keys.add(k)
+                else:
+                    dead_keys.add(k)
     return False
 
 
@@ -946,6 +1003,8 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
         # Stage 3: Making the new voice (parallelized 12x for fast long-video rendering)
         job.update({"stage": 3, "progress": 55, "message": "Making the new dubbed voice (12x parallel)..."})
         key_idx_ref = [0]
+        dead_tts_keys: set = set()
+        tts_key_lock = threading.Lock()
         total_segs = len(segments)
         seg_results: Dict[int, tuple] = {}
 
@@ -961,10 +1020,10 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
             seg_gender = seg.get("gender", "male")
             expressive = bool(getattr(req, "expressive_dub", True))
             used_gemini = False
-            if req.voice_engine == "gemini" and keys:
+            if req.voice_engine == "gemini" and keys and len(dead_tts_keys) < len(keys):
                 used_gemini = tts_gemini_segment(
                     seg["translated"], req.target_lang, seg_gender, keys, key_idx_ref, seg_wav,
-                    seg=seg, expressive=expressive,
+                    seg=seg, expressive=expressive, dead_keys=dead_tts_keys, key_lock=tts_key_lock,
                 )
             if not used_gemini:
                 tts_edge_segment(
@@ -1141,7 +1200,7 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
                     "-i", str(src_path), "-i", str(final_audio),
                     "-filter_complex", blur_fc,
                     "-map", "[vout]", "-map", "1:a:0",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+                    *_get_fast_video_enc_args(),
                     "-c:a", "aac", "-b:a", "192k",
                     "-shortest",
                 ]
@@ -1503,7 +1562,41 @@ class VideoEditRequest(BaseModel):
     blur_boxes: List[BlurBox] = []
 
 
-def _apply_video_edit_sync(in_path: Path, out_path: Path, req: VideoEditRequest) -> dict:
+def _run_ffmpeg_with_progress(cmd: List[str], duration: float, timeout_s: int, job: Optional[dict] = None, label: str = "Rendering") -> None:
+    """Run FFmpeg with -progress pipe:1 so the UI displays live encode percentage."""
+    if not job or duration <= 0:
+        subprocess.run(cmd, check=True, timeout=timeout_s)
+        return
+    # Insert -progress pipe:1 right before output path
+    p_cmd = cmd[:-1] + ["-progress", "pipe:1", "-nostats", cmd[-1]]
+    job.update({"edit_progress": 2, "edit_message": f"{label}... 2%"})
+    proc = subprocess.Popen(p_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+    start_t = time.time()
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if time.time() - start_t > timeout_s:
+                proc.kill()
+                raise RuntimeError("Video render timed out.")
+            line = line.strip()
+            if line.startswith("out_time_us="):
+                try:
+                    us = int(line.split("=", 1)[1])
+                    pct = max(2, min(98, int((us / (duration * 1_000_000.0)) * 100)))
+                    job.update({"edit_progress": pct, "edit_message": f"{label}... {pct}%"})
+                except Exception:
+                    pass
+        ret = proc.wait(timeout=15)
+        if ret != 0:
+            err = (proc.stderr.read() if proc.stderr else "")[-300:]
+            raise RuntimeError(err or f"FFmpeg exited with code {ret}")
+        job.update({"edit_progress": 100, "edit_message": f"{label}... 100%"})
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def _apply_video_edit_sync(in_path: Path, out_path: Path, req: VideoEditRequest, job: Optional[dict] = None) -> dict:
     meta = probe_media(in_path)
     if not meta.get("has_video"):
         raise RuntimeError("No video track available to crop or blur.")
@@ -1518,13 +1611,13 @@ def _apply_video_edit_sync(in_path: Path, out_path: Path, req: VideoEditRequest)
         by = max(0, min(vh - 8, int(round(max(0.0, min(1.0, b.y)) * vh)) // 2 * 2))
         bw = max(8, min(vw - bx, int(round(max(0.01, min(1.0, b.w)) * vw)) // 2 * 2))
         bh = max(8, min(vh - by, int(round(max(0.01, min(1.0, b.h)) * vh)) // 2 * 2))
-        sigma = max(4, min(40, int(b.strength or 18)))
+        sz = max(6, min(28, int(b.strength or 16)))
         m_lbl = f"m{idx}"
         c_lbl = f"c{idx}"
         b_lbl = f"b{idx}"
         out_lbl = f"v{idx}"
         filters.append(f"[{cur}]split[{m_lbl}][{c_lbl}]")
-        filters.append(f"[{c_lbl}]crop={bw}:{bh}:{bx}:{by},gblur=sigma={sigma}:steps=2[{b_lbl}]")
+        filters.append(f"[{c_lbl}]crop={bw}:{bh}:{bx}:{by},avgblur=sizeX={sz}:sizeY={max(6, sz - 2)}[{b_lbl}]")
         filters.append(f"[{m_lbl}][{b_lbl}]overlay={bx}:{by}[{out_lbl}]")
         cur = out_lbl
 
@@ -1547,13 +1640,13 @@ def _apply_video_edit_sync(in_path: Path, out_path: Path, req: VideoEditRequest)
         "-filter_complex", fc,
         "-map", f"[{cur}]",
         "-map", "0:a:0?",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+        *_get_fast_video_enc_args(),
         "-c:a", "copy",
     ]
     if in_path.stat().st_size < 200 * 1024 * 1024:
         cmd.extend(["-movflags", "+faststart"])
     cmd.append(str(out_path))
-    subprocess.run(cmd, check=True, timeout=ff_timeout)
+    _run_ffmpeg_with_progress(cmd, float(meta["duration"]), ff_timeout, job=job, label="Applying blur/crop on server")
     return {"size_mb": round(out_path.stat().st_size / (1024 * 1024), 2)}
 
 
@@ -1570,7 +1663,7 @@ async def edit_job_video(job_id: str, req: VideoEditRequest):
     out_path = OUTPUTS_DIR / out_filename
     loop = asyncio.get_running_loop()
     try:
-        res = await loop.run_in_executor(None, _apply_video_edit_sync, in_path, out_path, req)
+        res = await loop.run_in_executor(None, _apply_video_edit_sync, in_path, out_path, req, job)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Edit failed: {exc}")
 
