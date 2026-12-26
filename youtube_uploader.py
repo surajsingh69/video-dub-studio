@@ -166,8 +166,9 @@ def get_yt_status(verify: bool = True) -> dict:
                                 if items:
                                     channel_title = items[0]["snippet"]["title"]
                                     tok["channel_title"] = channel_title
-                            except Exception:
-                                pass
+                            except Exception as api_exc:
+                                if "accessNotConfigured" in str(api_exc) or "has not been used in project" in str(api_exc):
+                                    error_msg = "Enable 'YouTube Data API v3' in Google Cloud Console before uploading."
                         TOKEN_FILE.write_text(json.dumps(tok, indent=2), encoding="utf-8")
                         connected = True
                     except Exception as exc:

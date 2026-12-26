@@ -801,8 +801,8 @@
           lbl.innerText = `YouTube: ${st.channel_title || 'Connected'}`;
           disc.classList.remove('hidden');
           document.getElementById('ytManualCodeBox').classList.add('hidden');
-          cs.innerText = `Connected to "${st.channel_title || 'YouTube'}" ✓`;
-          badge.innerText = `Channel: ${st.channel_title || 'Connected'} ✓`;
+          cs.innerText = st.error ? `Connected ✓ — Note: ${st.error}` : `Connected to "${st.channel_title || 'YouTube'}" ✓`;
+          badge.innerText = st.error ? st.error : `Channel: ${st.channel_title || 'Connected'} ✓`;
         } else if (st.error) {
           lbl.innerText = 'Reconnect YouTube';
           disc.classList.add('hidden');
