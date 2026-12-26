@@ -1234,10 +1234,16 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
             if src_path.stat().st_size < 200 * 1024 * 1024:
                 mux_cmd.extend(["-movflags", "+faststart"])
             mux_cmd.append(str(out_path))
-            subprocess.run(
+            _run_ffmpeg_with_progress(
                 mux_cmd,
-                check=True,
-                timeout=ff_timeout,
+                duration,
+                ff_timeout,
+                job=job,
+                label="Rendering final MP4 (blurring & muxing)" if req.caption_blur else "Rendering final MP4",
+                progress_key="progress",
+                message_key="message",
+                pct_start=88,
+                pct_end=97,
             )
 
         size_mb = round(out_path.stat().st_size / (1024 * 1024), 2)
@@ -1581,14 +1587,23 @@ class VideoEditRequest(BaseModel):
     blur_boxes: List[BlurBox] = []
 
 
-def _run_ffmpeg_with_progress(cmd: List[str], duration: float, timeout_s: int, job: Optional[dict] = None, label: str = "Rendering") -> None:
+def _run_ffmpeg_with_progress(
+    cmd: List[str],
+    duration: float,
+    timeout_s: int,
+    job: Optional[dict] = None,
+    label: str = "Rendering",
+    progress_key: str = "edit_progress",
+    message_key: str = "edit_message",
+    pct_start: int = 2,
+    pct_end: int = 99,
+) -> None:
     """Run FFmpeg with -progress pipe:1 so the UI displays live encode percentage."""
     if not job or duration <= 0:
         subprocess.run(cmd, check=True, timeout=timeout_s)
         return
-    # Insert -progress pipe:1 right before output path
     p_cmd = cmd[:-1] + ["-progress", "pipe:1", "-nostats", cmd[-1]]
-    job.update({"edit_progress": 2, "edit_message": f"{label}... 2%"})
+    job.update({progress_key: pct_start, message_key: f"{label}... 0%"})
     proc = subprocess.Popen(p_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
     start_t = time.time()
     try:
@@ -1601,15 +1616,16 @@ def _run_ffmpeg_with_progress(cmd: List[str], duration: float, timeout_s: int, j
             if line.startswith("out_time_us="):
                 try:
                     us = int(line.split("=", 1)[1])
-                    pct = max(2, min(98, int((us / (duration * 1_000_000.0)) * 100)))
-                    job.update({"edit_progress": pct, "edit_message": f"{label}... {pct}%"})
+                    raw_pct = max(0, min(99, int((us / (duration * 1_000_000.0)) * 100)))
+                    mapped = pct_start + int((raw_pct / 100.0) * max(1, pct_end - pct_start))
+                    job.update({progress_key: mapped, message_key: f"{label}... {raw_pct}%"})
                 except Exception:
                     pass
         ret = proc.wait(timeout=15)
         if ret != 0:
             err = (proc.stderr.read() if proc.stderr else "")[-300:]
             raise RuntimeError(err or f"FFmpeg exited with code {ret}")
-        job.update({"edit_progress": 100, "edit_message": f"{label}... 100%"})
+        job.update({progress_key: pct_end, message_key: f"{label}... 100%"})
     finally:
         if proc.poll() is None:
             proc.kill()
