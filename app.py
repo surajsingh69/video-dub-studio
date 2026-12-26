@@ -1646,7 +1646,12 @@ class YouTubeUploadRequest(BaseModel):
     publish_at: str = ""
 
 
-def _public_callback_url(request: Request) -> str:
+FIXED_LOCAL_REDIRECT = "http://127.0.0.1:8001/api/youtube/oauth2callback"
+
+
+def _public_callback_url(request: Request, use_fixed: bool = False) -> str:
+    if use_fixed:
+        return FIXED_LOCAL_REDIRECT
     proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip()
     host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
     if host:
@@ -1658,6 +1663,7 @@ def _public_callback_url(request: Request) -> str:
 async def youtube_status(request: Request):
     st = youtube_uploader.get_yt_status()
     st["redirect_uri"] = _public_callback_url(request)
+    st["fixed_redirect_uri"] = FIXED_LOCAL_REDIRECT
     return st
 
 
@@ -1670,12 +1676,41 @@ async def youtube_config(req: YouTubeConfigRequest):
 
 
 @app.get("/api/youtube/auth-url")
-async def youtube_auth_url(request: Request):
+async def youtube_auth_url(request: Request, use_fixed: int = 0):
     try:
-        url = youtube_uploader.build_yt_auth_url(_public_callback_url(request))
-        return {"auth_url": url}
+        cb = _public_callback_url(request, use_fixed=bool(use_fixed))
+        url = youtube_uploader.build_yt_auth_url(cb)
+        return {"auth_url": url, "redirect_uri": cb}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+class YouTubeCompleteRequest(BaseModel):
+    code: str = ""
+    state: str = ""
+    callback_url: str = ""
+    redirect_uri: str = ""
+
+
+@app.post("/api/youtube/complete")
+async def youtube_complete_oauth(request: Request, req: YouTubeCompleteRequest):
+    code = req.code.strip()
+    state = req.state.strip()
+    redirect_uri = req.redirect_uri.strip()
+    if req.callback_url.strip():
+        parsed = urllib.parse.urlparse(req.callback_url.strip())
+        qs = urllib.parse.parse_qs(parsed.query)
+        code = (qs.get("code") or [code])[0]
+        state = (qs.get("state") or [state])[0]
+        if parsed.scheme and parsed.netloc:
+            redirect_uri = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+    if not code:
+        raise HTTPException(status_code=400, detail="Paste the full URL from the browser address bar (missing ?code=...).")
+    try:
+        res = youtube_uploader.finish_yt_oauth(code, redirect_uri or FIXED_LOCAL_REDIRECT, state=state)
+        return {"ok": True, "channel_title": res.get("channel_title", "Connected")}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not complete YouTube login: {exc}")
 
 
 @app.get("/api/youtube/oauth2callback", name="youtube_oauth_callback", response_class=HTMLResponse)
@@ -1692,11 +1727,21 @@ async def youtube_oauth_callback(request: Request, code: str = "", state: str = 
             f"<html><body style='font-family:sans-serif;padding:24px;'>"
             f"<h2>Connected to YouTube: {ch}</h2>"
             f"<p>You can close this window and return to Video Language Dubbing Studio.</p>"
-            f"<script>if(window.opener){{window.opener.postMessage({{ytConnected:true,channel:{json.dumps(ch)}}},'*');}}setTimeout(()=>window.close(),1200);</script>"
+            f"<script>if(window.opener){{window.opener.postMessage({{ytConnected:true,ytOAuthCode:{json.dumps(code)},ytOAuthState:{json.dumps(state)},channel:{json.dumps(ch)}}},'*');}}setTimeout(()=>window.close(),1200);</script>"
             f"</body></html>"
         )
     except Exception as exc:
-        return HTMLResponse(f"<h3>YouTube OAuth Error</h3><pre>{exc}</pre>", status_code=500)
+        # Relay code + state back to a remote opener (e.g. Kaggle tab using fixed 127.0.0.1 redirect) or allow manual paste
+        full_url = str(request.url)
+        return HTMLResponse(
+            f"<html><body style='font-family:sans-serif;padding:24px;max-width:640px;'>"
+            f"<h2>Authorization Code Ready</h2>"
+            f"<p>Sending code back to Video Language Dubbing Studio... If this tab does not close automatically, copy the URL below and paste it into <strong>YouTube Setup</strong>:</p>"
+            f"<input type='text' readonly value={json.dumps(full_url)} style='width:100%;padding:8px;font-family:monospace;' onclick='this.select()' />"
+            f"<p style='color:#666;font-size:12px;margin-top:12px;'>Local note: {exc}</p>"
+            f"<script>if(window.opener){{window.opener.postMessage({{ytOAuthCode:{json.dumps(code)},ytOAuthState:{json.dumps(state)},ytCallbackUrl:{json.dumps(full_url)}}},'*');setTimeout(()=>window.close(),1000);}}</script>"
+            f"</body></html>"
+        )
 
 
 @app.post("/api/youtube/disconnect")

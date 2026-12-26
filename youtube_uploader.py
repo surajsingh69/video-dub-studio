@@ -30,10 +30,19 @@ def load_yt_config() -> dict:
 
 
 def save_yt_config(client_id: str, client_secret: str) -> None:
+    cid = client_id.strip()
+    csec = client_secret.strip()
+    prev = load_yt_config()
     CREDS_FILE.write_text(
-        json.dumps({"client_id": client_id.strip(), "client_secret": client_secret.strip()}, indent=2),
+        json.dumps({"client_id": cid, "client_secret": csec}, indent=2),
         encoding="utf-8",
     )
+    if (prev.get("client_id") != cid or prev.get("client_secret") != csec) and TOKEN_FILE.exists():
+        # Clear stale token bound to an old client ID / revoked client secret
+        try:
+            TOKEN_FILE.unlink()
+        except Exception:
+            pass
 
 
 def _client_config(cfg: dict, redirect_uri: str) -> dict:
@@ -112,19 +121,70 @@ def finish_yt_oauth(code: str, redirect_uri: str, state: str = "") -> dict:
     return {"channel_title": channel_title}
 
 
-def get_yt_status() -> dict:
+def get_yt_status(verify: bool = True) -> dict:
     cfg = load_yt_config()
     configured = bool(cfg.get("client_id") and cfg.get("client_secret"))
     connected = False
     channel_title = ""
+    error_msg = ""
     if TOKEN_FILE.exists():
         try:
             tok = json.loads(TOKEN_FILE.read_text(encoding="utf-8"))
-            connected = bool(tok.get("token") or tok.get("refresh_token"))
+            has_creds = bool(tok.get("token") or tok.get("refresh_token"))
             channel_title = tok.get("channel_title") or "Connected"
+            if has_creds and verify and tok.get("refresh_token"):
+                # Periodically validate token against Google when file is >45 min old so revoked secrets are detected immediately
+                age_s = 999999
+                try:
+                    import time
+                    age_s = time.time() - TOKEN_FILE.stat().st_mtime
+                except Exception:
+                    pass
+                if age_s > 2700 or channel_title == "YouTube Channel":
+                    try:
+                        from google.auth.transport.requests import Request
+                        from google.oauth2.credentials import Credentials
+                        from googleapiclient.discovery import build
+
+                        creds = Credentials(
+                            token=tok.get("token"),
+                            refresh_token=tok.get("refresh_token"),
+                            token_uri=tok.get("token_uri", "https://oauth2.googleapis.com/token"),
+                            client_id=cfg.get("client_id") or tok.get("client_id"),
+                            client_secret=cfg.get("client_secret") or tok.get("client_secret"),
+                            scopes=tok.get("scopes", YT_SCOPES),
+                        )
+                        creds.refresh(Request())
+                        tok["token"] = creds.token
+                        tok["client_id"] = creds.client_id
+                        tok["client_secret"] = creds.client_secret
+                        if channel_title in ("", "YouTube Channel", "Connected"):
+                            try:
+                                yt = build("youtube", "v3", credentials=creds)
+                                ch = yt.channels().list(part="snippet", mine=True).execute()
+                                items = ch.get("items") or []
+                                if items:
+                                    channel_title = items[0]["snippet"]["title"]
+                                    tok["channel_title"] = channel_title
+                            except Exception:
+                                pass
+                        TOKEN_FILE.write_text(json.dumps(tok, indent=2), encoding="utf-8")
+                        connected = True
+                    except Exception as exc:
+                        err_s = str(exc)
+                        if "invalid_client" in err_s or "invalid_grant" in err_s:
+                            error_msg = "Client secret changed or token revoked — save valid Client ID/Secret and reconnect once."
+                            connected = False
+                        else:
+                            # Network hiccup: don't drop local status
+                            connected = has_creds
+                else:
+                    connected = True
+            else:
+                connected = has_creds
         except Exception:
             pass
-    return {"configured": configured, "connected": connected, "channel_title": channel_title}
+    return {"configured": configured, "connected": connected, "channel_title": channel_title, "error": error_msg}
 
 
 def disconnect_yt() -> None:

@@ -50,12 +50,16 @@
         <span class="text-sm font-bold text-gray-900"><i class="fab fa-youtube text-red-600 mr-1.5"></i>Direct YouTube Upload Setup (OAuth)</span>
         <button type="button" onclick="toggleYtDrawer()" class="text-xs text-gray-500 hover:text-gray-800">Close</button>
       </div>
-      <div class="bg-sky-50 border border-sky-200 rounded-xl p-2.5 text-[11px] text-sky-900 space-y-1">
-        <p>Add this <strong>Authorized Redirect URI</strong> in Google Cloud Console → OAuth Client:</p>
+      <div class="bg-sky-50 border border-sky-200 rounded-xl p-2.5 text-[11px] text-sky-900 space-y-1.5">
+        <p>Add this <strong>Authorized Redirect URI</strong> ONCE in Google Cloud Console → OAuth Client (works forever even if Kaggle URL changes):</p>
         <div class="flex items-center gap-2">
           <input id="ytRedirectUri" type="text" readonly class="flex-1 rounded-lg border border-sky-200 bg-white px-2 py-1 font-mono text-[11px]" />
           <button type="button" onclick="copyField('ytRedirectUri', this)" class="px-2.5 py-1 rounded-lg bg-sky-600 text-white font-bold text-[11px]">Copy</button>
         </div>
+        <label id="ytFixedWrap" class="hidden inline-flex items-center gap-1.5 text-[11px] text-sky-900 cursor-pointer select-none">
+          <input id="ytUseFixedRedirect" type="checkbox" checked onchange="updateYtRedirectPreview()" class="accent-sky-600" />
+          <span>Use fixed <code>http://127.0.0.1:8001/api/youtube/oauth2callback</code> (prevents <code>redirect_uri_mismatch</code> on Kaggle)</span>
+        </label>
       </div>
       <div class="grid sm:grid-cols-2 gap-2">
         <input id="ytClientId" type="text" placeholder="Google OAuth Client ID" class="rounded-xl border border-gray-300 px-3 py-2 text-xs font-mono focus:outline-none focus:border-amber-500" />
@@ -68,6 +72,13 @@
         </button>
         <button type="button" id="ytDisconnectBtn" onclick="disconnectYouTube()" class="hidden bg-gray-100 hover:bg-gray-200 text-gray-700 font-semibold px-3 py-2 rounded-xl text-xs">Disconnect</button>
         <span id="ytConnStatus" class="text-xs text-gray-600"></span>
+      </div>
+      <div id="ytManualCodeBox" class="hidden bg-amber-50 border border-amber-200 rounded-xl p-2.5 space-y-1.5">
+        <p class="text-[11px] text-amber-900">After Google Allow redirects to <code>127.0.0.1:8001</code>, if this doesn't auto-connect in 2s, paste that address-bar URL here:</p>
+        <div class="flex gap-2">
+          <input id="ytManualUrlInput" type="text" placeholder="Paste http://127.0.0.1:8001/api/youtube/oauth2callback?code=... here" class="flex-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs font-mono" />
+          <button type="button" onclick="completeManualYtUrl()" class="bg-amber-400 hover:bg-amber-500 text-gray-900 font-bold px-3 py-1.5 rounded-lg text-xs whitespace-nowrap">Finish Connect</button>
+        </div>
       </div>
     </section>
 
@@ -761,12 +772,27 @@
       document.getElementById('ytDrawer').classList.toggle('hidden');
     }
 
+    let ytPublicRedirectUri = '';
+    let ytFixedRedirectUri = 'http://127.0.0.1:8001/api/youtube/oauth2callback';
+
+    function isRemoteHost() {
+      return !['127.0.0.1', 'localhost', '::1'].includes(location.hostname);
+    }
+
+    function updateYtRedirectPreview() {
+      const useFixed = isRemoteHost() && !!document.getElementById('ytUseFixedRedirect')?.checked;
+      document.getElementById('ytRedirectUri').value = useFixed ? ytFixedRedirectUri : (ytPublicRedirectUri || ytFixedRedirectUri);
+    }
+
     async function refreshYouTubeStatus() {
       try {
         const res = await fetch('/api/youtube/status');
         const st = await res.json();
         ytConnected = !!st.connected;
-        if (st.redirect_uri) document.getElementById('ytRedirectUri').value = st.redirect_uri;
+        ytPublicRedirectUri = st.redirect_uri || '';
+        ytFixedRedirectUri = st.fixed_redirect_uri || ytFixedRedirectUri;
+        if (isRemoteHost()) document.getElementById('ytFixedWrap').classList.remove('hidden');
+        updateYtRedirectPreview();
         const lbl = document.getElementById('ytHeaderLabel');
         const disc = document.getElementById('ytDisconnectBtn');
         const cs = document.getElementById('ytConnStatus');
@@ -774,8 +800,14 @@
         if (st.connected) {
           lbl.innerText = `YouTube: ${st.channel_title || 'Connected'}`;
           disc.classList.remove('hidden');
+          document.getElementById('ytManualCodeBox').classList.add('hidden');
           cs.innerText = `Connected to "${st.channel_title || 'YouTube'}" ✓`;
           badge.innerText = `Channel: ${st.channel_title || 'Connected'} ✓`;
+        } else if (st.error) {
+          lbl.innerText = 'Reconnect YouTube';
+          disc.classList.add('hidden');
+          cs.innerText = st.error;
+          badge.innerText = st.error;
         } else {
           lbl.innerText = st.configured ? 'Connect YouTube' : 'YouTube Setup';
           disc.classList.add('hidden');
@@ -800,13 +832,30 @@
     }
 
     async function connectYouTube() {
-      const res = await fetch('/api/youtube/auth-url');
+      const useFixed = isRemoteHost() && !!document.getElementById('ytUseFixedRedirect')?.checked;
+      const res = await fetch(`/api/youtube/auth-url?use_fixed=${useFixed ? 1 : 0}`);
       const d = await res.json();
       if (!res.ok) {
         document.getElementById('ytDrawer').classList.remove('hidden');
         return alert(d.detail || 'Save Google Client ID & Secret first');
       }
+      if (useFixed) document.getElementById('ytManualCodeBox').classList.remove('hidden');
       window.open(d.auth_url, 'yt_oauth', 'width=560,height=680');
+    }
+
+    async function completeManualYtUrl() {
+      const callback_url = document.getElementById('ytManualUrlInput').value.trim();
+      if (!callback_url) return alert('Paste the URL from the browser address bar.');
+      const res = await fetch('/api/youtube/complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ callback_url, redirect_uri: ytFixedRedirectUri })
+      });
+      const d = await res.json();
+      if (!res.ok) return alert(d.detail || 'Could not complete login');
+      document.getElementById('ytManualUrlInput').value = '';
+      document.getElementById('ytManualCodeBox').classList.add('hidden');
+      await refreshYouTubeStatus();
     }
 
     async function disconnectYouTube() {
@@ -814,8 +863,22 @@
       await refreshYouTubeStatus();
     }
 
-    window.addEventListener('message', (ev) => {
-      if (ev.data && ev.data.ytConnected) refreshYouTubeStatus();
+    window.addEventListener('message', async (ev) => {
+      if (!ev.data) return;
+      if (ev.data.ytOAuthCode && isRemoteHost()) {
+        try {
+          await fetch('/api/youtube/complete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              code: ev.data.ytOAuthCode,
+              state: ev.data.ytOAuthState || '',
+              redirect_uri: ytFixedRedirectUri
+            })
+          });
+        } catch (e) {}
+      }
+      if (ev.data.ytConnected || ev.data.ytOAuthCode) refreshYouTubeStatus();
     });
 
     async function generateThumbnail() {
