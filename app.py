@@ -271,7 +271,7 @@ _NON_LATIN_LANGS = {"hi", "ur", "ta", "te", "bn", "mr", "ar", "ja", "ko"}
 
 
 def merge_close_segments(segments: List[dict]) -> List[dict]:
-    """Merge fragmented sub-sentence Whisper segments so translators see complete sentences."""
+    """Merge fragmented sub-sentence Whisper segments only across tiny micro-pauses so shot sync stays tight."""
     if len(segments) <= 1:
         return segments
     merged: List[dict] = [dict(segments[0])]
@@ -281,7 +281,7 @@ def merge_close_segments(segments: List[dict]) -> List[dict]:
         comb_dur = nxt["end"] - prev["start"]
         prev_txt = prev["text"].rstrip()
         ends_sentence = prev_txt.endswith((".", "!", "?", "।", "。", "？", "！"))
-        if not ends_sentence and gap <= 0.22 and comb_dur <= 6.8 and (len(prev_txt) + len(nxt["text"])) <= 180:
+        if not ends_sentence and gap <= 0.14 and comb_dur <= 5.5 and (len(prev_txt) + len(nxt["text"])) <= 160:
             prev["end"] = nxt["end"]
             prev["text"] = f"{prev_txt} {nxt['text'].lstrip()}".strip()
         else:
@@ -371,12 +371,18 @@ def translate_segments_batch(segments: List[dict], target_lang: str, keys: List[
 
     def _translate_one_batch(batch_idx: int, chunk_items: List[tuple]) -> tuple:
         if keys:
-            indexed = {str(i): txt for i, (_, txt) in enumerate(chunk_items)}
+            indexed = {
+                str(i): {
+                    "dur": f"{max(0.4, float(segments[orig_i]['end']) - float(segments[orig_i]['start'])):.1f}s",
+                    "line": txt,
+                }
+                for i, (orig_i, txt) in enumerate(chunk_items)
+            }
             prompt = (
-                f"You are an expert voice-acting & dubbing director for storytelling and manhwa videos. "
-                f"For EVERY numbered line:\n"
-                f"1. Translate naturally into spoken, emotional {lang_name} that feels vivid when acted aloud (like a real dubbing artist, NOT stiff textbook translation), matching approximate speaking duration and keeping expressive punctuation (! ? ... ,).\n"
-                f"2. Fix obvious speech-recognition typos if clear from context, and NEVER leave English lines untranslated except character names or RPG ranks (like S-Rank).\n"
+                f"You are an expert voice-acting & dubbing script adapter for storytelling and manhwa videos. "
+                f"For EVERY numbered entry (which gives target speaking length 'dur' and original 'line'):\n"
+                f"1. Translate naturally into spoken, emotional {lang_name} that feels vivid when acted aloud AND matches the target speaking duration 'dur' closely so mouth/scene visual timing stays in exact sync (keep concise, no extra padding words).\n"
+                f"2. Fix obvious speech-recognition typos if clear from context, keep expressive punctuation (! ? ... ,), and NEVER leave English lines untranslated except character names or RPG ranks (like S-Rank).\n"
                 f"3. Tag each line's acting delivery 'emotion' as ONE of: neutral, dramatic, excited, tense, angry, sad, whisper, hopeful.\n"
                 f"Return ONLY a JSON object mapping \"0\"..\"{len(chunk_items) - 1}\" to {{\"text\": \"...\", \"emotion\": \"...\"}}:\n"
                 + json.dumps(indexed, ensure_ascii=False)
@@ -966,12 +972,13 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
                 whisper_input,
                 beam_size=beam,
                 best_of=1,
+                word_timestamps=True,
                 vad_filter=vad,
                 vad_parameters={
-                    "threshold": 0.25,
-                    "min_speech_duration_ms": 100,
-                    "min_silence_duration_ms": 350,
-                    "speech_pad_ms": 250,
+                    "threshold": 0.28,
+                    "min_speech_duration_ms": 110,
+                    "min_silence_duration_ms": 300,
+                    "speech_pad_ms": 120,
                 } if vad else None,
                 condition_on_previous_text=False,
                 no_speech_threshold=0.8 if vad else 0.85,
@@ -981,9 +988,33 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
             out_segs = []
             last_ui_t = 0.0
             for s in raw_s:
-                txt = s.text.strip()
-                if txt:
-                    out_segs.append({"start": float(s.start), "end": float(s.end), "text": txt})
+                words = list(getattr(s, "words", None) or [])
+                if words:
+                    # Split at >=0.45s pauses inside a segment and snap [start, end] to exact spoken word edges
+                    cur_words = [words[0]]
+                    for w in words[1:]:
+                        if (float(w.start) - float(cur_words[-1].end)) >= 0.45:
+                            grp_txt = "".join(cw.word for cw in cur_words).strip()
+                            if grp_txt:
+                                out_segs.append({
+                                    "start": float(cur_words[0].start),
+                                    "end": float(cur_words[-1].end),
+                                    "text": grp_txt,
+                                })
+                            cur_words = [w]
+                        else:
+                            cur_words.append(w)
+                    grp_txt = "".join(cw.word for cw in cur_words).strip()
+                    if grp_txt:
+                        out_segs.append({
+                            "start": float(cur_words[0].start),
+                            "end": float(cur_words[-1].end),
+                            "text": grp_txt,
+                        })
+                else:
+                    txt = s.text.strip()
+                    if txt:
+                        out_segs.append({"start": float(s.start), "end": float(s.end), "text": txt})
                 now_t = time.time()
                 if now_t - last_ui_t >= 1.0:
                     last_ui_t = now_t
@@ -1034,6 +1065,18 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
             except Exception:
                 return 1.0
 
+        def _atempo_chain(ratio: float) -> str:
+            parts = []
+            r = ratio
+            while r > 2.0:
+                parts.append("atempo=2.0")
+                r /= 2.0
+            while r < 0.5:
+                parts.append("atempo=0.5")
+                r /= 0.5
+            parts.append(f"atempo={r:.4f}")
+            return ",".join(parts)
+
         def _synth_one(idx: int, seg: dict):
             seg_wav = work_dir / f"seg_{idx:03d}.wav"
             seg_gender = seg.get("gender", "male")
@@ -1050,40 +1093,55 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
                     seg=seg, expressive=expressive,
                 )
 
-            slot = max(0.8, (segments[idx + 1]["start"] - seg["start"] - 0.06) if idx + 1 < total_segs else (duration - seg["start"]))
+            orig_dur = max(0.35, float(seg["end"]) - float(seg["start"]))
+            hard_slot = max(0.30, (float(segments[idx + 1]["start"]) - float(seg["start"]) - 0.015) if idx + 1 < total_segs else (duration - float(seg["start"])))
+            target_dur = min(orig_dur, hard_slot)
             seg_dur = _wav_dur(seg_wav)
-            if seg_dur > slot:
-                # Cap speed-up at 1.42x so emotional voice delivery stays natural without sounding rushed
-                tempo = min(1.42, seg_dur / slot)
+
+            # Match exact original spoken duration per segment so audio & video never drift out of sync
+            if seg_dur > target_dur + 0.02:
+                tempo = min(2.8, seg_dur / target_dur)
                 fitted = work_dir / f"seg_{idx:03d}_fit.wav"
+                fade_st = max(0.05, target_dur - 0.015)
+                af = f"{_atempo_chain(tempo)},atrim=0:{target_dur:.4f},afade=t=out:st={fade_st:.4f}:d=0.015"
                 subprocess.run(
-                    ["ffmpeg", "-y", "-v", "error", "-threads", "1", "-i", str(seg_wav), "-af", f"atempo={tempo:.3f}", "-ar", "48000", "-ac", "2", str(fitted)],
+                    ["ffmpeg", "-y", "-v", "error", "-threads", "1", "-i", str(seg_wav), "-af", af, "-ar", "48000", "-ac", "2", str(fitted)],
                     check=True,
                 )
                 seg_wav = fitted
-            return idx, seg["start"], seg_wav
+            elif seg_dur < target_dur - 0.06 and seg_dur > 0.25:
+                # Gently expand short translations (down to 0.84x) so phrasing aligns cleanly with original clip length
+                tempo = max(0.84, seg_dur / target_dur)
+                if tempo < 0.96:
+                    fitted = work_dir / f"seg_{idx:03d}_fit.wav"
+                    subprocess.run(
+                        ["ffmpeg", "-y", "-v", "error", "-threads", "1", "-i", str(seg_wav), "-af", _atempo_chain(tempo), "-ar", "48000", "-ac", "2", str(fitted)],
+                        check=True,
+                    )
+                    seg_wav = fitted
+            return idx, float(seg["start"]), hard_slot, seg_wav
 
         done_cnt = 0
         with ThreadPoolExecutor(max_workers=voice_workers) as pool:
             futs = [pool.submit(_synth_one, i, s) for i, s in enumerate(segments)]
             for fut in as_completed(futs):
-                i, st, sw = fut.result()
-                seg_results[i] = (st, sw)
+                i, st, hslot, sw = fut.result()
+                seg_results[i] = (st, hslot, sw)
                 done_cnt += 1
                 pct = 55 + int((done_cnt / total_segs) * 25)
                 job.update({"progress": pct, "message": f"Making new voice ({done_cnt}/{total_segs})..."})
 
         seg_files = [seg_results[i] for i in range(total_segs)]
 
-        # Stage 4: Making your video (streaming 48kHz PCM timeline - works for 1000+ segments / long videos)
-        job.update({"stage": 4, "progress": 84, "message": "Assembling voice timeline & mixing video..."})
+        # Stage 4: Zero-drift 48kHz PCM timeline locked to exact original segment start/end timestamps
+        job.update({"stage": 4, "progress": 84, "message": "Locking voice timeline to video..."})
         voice_track = work_dir / "voice_full.wav"
         sr = 48000
         bytes_per_frame = 4  # stereo 16-bit
         cursor_frames = 0
-        total_frames = int(duration * sr)
+        total_frames = max(1, int(round(duration * sr)))
         duck_intervals: List[tuple] = [
-            (int(max(0.0, seg["start"] - 0.12) * sr), int(min(duration, seg["end"] + 0.15) * sr))
+            (int(max(0.0, seg["start"] - 0.10) * sr), int(min(duration, seg["end"] + 0.12) * sr))
             for seg in segments
         ]
 
@@ -1092,15 +1150,25 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
             wf.setsampwidth(2)
             wf.setframerate(sr)
 
-            for st, fpath in seg_files:
-                target_frame = max(cursor_frames, int(max(0.0, st) * sr))
+            for st, hslot, fpath in seg_files:
+                target_frame = min(total_frames, int(round(max(0.0, st) * sr)))
                 if target_frame > cursor_frames:
                     gap_frames = target_frame - cursor_frames
                     wf.writeframes(b"\x00" * (gap_frames * bytes_per_frame))
                     cursor_frames = target_frame
+
+                slot_end_frame = min(total_frames, int(round((max(0.0, st) + hslot) * sr)))
+                max_seg_frames = max(0, slot_end_frame - cursor_frames)
+                if max_seg_frames <= 0:
+                    continue
+
                 with wave.open(str(fpath), "rb") as sf_in:
                     pcm_data = sf_in.readframes(sf_in.getnframes())
-                    n_frames = len(pcm_data) // bytes_per_frame
+                n_frames = len(pcm_data) // bytes_per_frame
+                if n_frames > max_seg_frames:
+                    pcm_data = pcm_data[: max_seg_frames * bytes_per_frame]
+                    n_frames = max_seg_frames
+                if n_frames > 0:
                     wf.writeframes(pcm_data)
                     duck_intervals.append((cursor_frames, cursor_frames + n_frames))
                     cursor_frames += n_frames
@@ -1109,7 +1177,8 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
                 wf.writeframes(b"\x00" * ((total_frames - cursor_frames) * bytes_per_frame))
 
         final_audio = work_dir / "final_audio.wav"
-        norm_af = "loudnorm=I=-14:TP=-1.5:LRA=11" if duration <= 180 else "alimiter=limit=0.95,volume=1.15"
+        base_norm = "loudnorm=I=-14:TP=-1.5:LRA=11" if duration <= 180 else "alimiter=limit=0.95,volume=1.15"
+        norm_af = f"{base_norm},apad=whole_dur={duration:.6f},atrim=0:{duration:.6f}"
         bgm_path = resolve_bgm_path(req.bgm_preset, req.bgm_upload_id)
         bgm_vol = max(0.05, min(0.55, float(req.bgm_volume or 0.22)))
         need_duck = (req.bg_mode == "keep") or (bgm_path is not None)
