@@ -173,19 +173,114 @@ def _pick_distinct_thumb(titles: List[str], candidate_thumb: str, target_lang_na
     return "WATCH NOW"
 
 
+def _sample_story_excerpt(segments: List[dict], max_chars: int = 2400) -> tuple:
+    """Sample transcript evenly across opening, middle, and climax so full story context is preserved."""
+    if not segments:
+        return "", ""
+    n = len(segments)
+    if n <= 36:
+        chosen = segments
+    else:
+        step = max(1, (n - 20) // 24)
+        idxs = sorted(set(list(range(0, min(10, n))) + list(range(10, n - 8, step)) + list(range(max(0, n - 8), n))))
+        chosen = [segments[i] for i in idxs[:38]]
+    orig_excerpt = " | ".join((s.get("text") or "").strip() for s in chosen if (s.get("text") or "").strip())[:max_chars]
+    tr_excerpt = " | ".join((s.get("translated") or "").strip() for s in chosen[:28] if (s.get("translated") or "").strip())[:1600]
+    return orig_excerpt, tr_excerpt
+
+
+def _extract_video_keyframes_b64(video_path: Optional[Path], duration: float = 0.0, max_frames: int = 2) -> List[str]:
+    """Extract small 640px JPEG keyframes from video for Gemini vision visual-style grounding."""
+    if not video_path or not video_path.exists() or video_path.suffix.lower() in (".m4a", ".mp3", ".wav", ".mka"):
+        return []
+    dur = max(2.0, float(duration or 0.0))
+    stamps = [min(dur - 0.5, dur * f) for f in ((0.20, 0.60) if max_frames >= 2 else (0.35,))]
+    out_b64: List[str] = []
+    for t in stamps:
+        try:
+            proc = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-ss", f"{max(0.2, t):.2f}",
+                    "-i", str(video_path),
+                    "-frames:v", "1",
+                    "-vf", "scale=640:-2",
+                    "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "5", "pipe:1",
+                ],
+                capture_output=True,
+                timeout=12,
+            )
+            if proc.returncode == 0 and len(proc.stdout) > 2000:
+                out_b64.append(base64.b64encode(proc.stdout).decode("ascii"))
+        except Exception:
+            continue
+    return out_b64
+
+
+def refine_visual_thumb_prompt(
+    base_prompt: str,
+    title: str,
+    gemini_keys: List[str],
+    frames_b64: Optional[List[str]] = None,
+    story_hint: str = "",
+) -> str:
+    """Use Gemini Vision on actual video frame(s) so generated thumbnail matches art style, characters & mood."""
+    if not gemini_keys or not frames_b64:
+        return base_prompt
+    parts: List[dict] = [
+        {
+            "text": (
+                f"Look closely at these actual frame(s) from the video.\n"
+                f"Title / Story theme: {title or base_prompt}\n"
+                f"Story context: {story_hint[:500] if story_hint else base_prompt}\n\n"
+                f"Write ONE concise (45-70 words) image-generation prompt for a viral 16:9 YouTube thumbnail that STAYS 100% FAITHFUL to:\n"
+                f"1. The exact visual medium & art style shown in the frames (e.g., stylized 3D Arcane animation, 2D manhwa, anime, or live action — NEVER invent a different style).\n"
+                f"2. The actual main character's look (exact hair color/style, face, eyes, outfit/jacket colors) and atmosphere/lighting shown.\n"
+                f"3. Clean high-contrast dramatic composition with no text, no logos, and no watermarks.\n"
+                f"Return ONLY the prompt text, nothing else."
+            )
+        }
+    ]
+    for b64 in frames_b64[:2]:
+        clean = b64.split(",", 1)[-1].strip()
+        if clean:
+            parts.append({"inlineData": {"mimeType": "image/jpeg", "data": clean}})
+    body = {"contents": [{"parts": parts}], "generationConfig": {"temperature": 0.25}}
+    for key in gemini_keys[:8]:
+        for g_model in ("gemini-3-flash-preview", "gemini-2.5-flash-lite", "gemini-flash-latest"):
+            try:
+                req = urllib.request.Request(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent",
+                    data=json.dumps(body).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "x-goog-api-key": key},
+                )
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                refined = data["candidates"][0]["content"]["parts"][0]["text"].strip().strip('"')
+                if len(refined) >= 25:
+                    return refined
+            except urllib.error.HTTPError as he:
+                if he.code in (401, 403, 429):
+                    break
+            except Exception:
+                continue
+    return base_prompt
+
+
 def generate_youtube_packaging(
     segments: List[dict],
     duration: float,
     target_lang_name: str,
     original_filename: str,
     gemini_keys: List[str],
+    video_path: Optional[Path] = None,
 ) -> dict:
     """
     Generate YouTube title options (scored with yt-package), thumbnail text (<=3 words, no title overlap),
     SEO description + 3 search queries (yt-seo), validated chapters (yt-chapters), and up to 15 tags.
     """
-    orig_excerpt = " ".join((s.get("text") or "").strip() for s in segments[:28])[:1600]
-    tr_excerpt = " ".join((s.get("translated") or "").strip() for s in segments[:20])[:1200]
+    orig_excerpt, tr_excerpt = _sample_story_excerpt(segments)
+    frames_b64 = _extract_video_keyframes_b64(video_path, duration=duration, max_frames=2)
     chapters = build_validated_chapters(segments, duration)
     clean_name = re.sub(r"[_\-]+", " ", Path(original_filename or "video").stem).strip()
     clean_name = re.sub(r"\b[0-9a-f]{8,}\b", "", clean_name).strip()
@@ -198,6 +293,11 @@ def generate_youtube_packaging(
             if chapters
             else "No chapters needed (video too short or single topic)."
         )
+        visual_note = (
+            "Attached frame(s) show the exact visual style and characters of this video — make sure 'thumb_prompt' matches the EXACT art style, character hair/clothing, and scene vibe shown!"
+            if frames_b64
+            else "Make 'thumb_prompt' match the exact story events and genre implied in the transcript (never invent unrelated generic scenes)."
+        )
         prompt = (
             f"You are a YouTube packaging & SEO specialist applying yt-package, yt-seo, and yt-chapters rules.\n"
             f"Target audience language: {target_lang_name}.\n"
@@ -208,18 +308,21 @@ def generate_youtube_packaging(
             f"   - NO vague filler words (never use: amazing, incredible, insane, crazy, huge, massive, ultimate, best, powerful, secret, revolutionary, epic, perfect, complete, everything).\n"
             f"   - Never invent fake numbers or claims not present in the transcript.\n"
             f"2. Write 'thumb_text': MAXIMUM 3 WORDS, high contrast, MUST NOT repeat any non-stop word used in your top titles.\n"
-            f"3. Write 'thumb_prompt': a vivid 16:9 YouTube thumbnail image prompt (following yt-package: clear main subject with expressive emotion/action, cinematic dramatic lighting, uncluttered high-contrast background leaving space for the bold 3-word text '{target_lang_name}', photorealistic, NO embedded text or watermarks).\n"
+            f"3. Write 'thumb_prompt': a vivid 16:9 YouTube thumbnail image prompt (following yt-package: clear main subject with expressive emotion/action, cinematic dramatic lighting, uncluttered high-contrast composition, NO embedded text or watermarks). {visual_note}\n"
             f"4. Write 'search_queries': exactly 3 realistic search queries a viewer types to find this video.\n"
             f"5. Write 'description_intro': 2 crisp opening lines (above the fold) that directly state what the viewer gets using those search query words, followed by 1 short paragraph explaining who it is for.\n"
             f"6. {chap_hint}\n"
             f"7. Write 'tags': up to 15 targeted tags (disambiguation, topic names, {target_lang_name} dub keywords; no spam).\n"
             f"Return ONLY valid JSON with keys: titles, thumb_text, thumb_prompt, search_queries, description_intro, chapter_titles, tags.\n"
             f"Filename hint: {clean_name or 'video'} (duration ~{dur_min} min)\n"
-            f"Source transcript: {orig_excerpt}\n"
+            f"Full-video story transcript samples: {orig_excerpt}\n"
             f"Translated sample: {tr_excerpt}"
         )
+        req_parts: List[dict] = [{"text": prompt}]
+        for b64 in frames_b64:
+            req_parts.append({"inlineData": {"mimeType": "image/jpeg", "data": b64}})
         body = {
-            "contents": [{"parts": [{"text": prompt}]}],
+            "contents": [{"parts": req_parts}],
             "generationConfig": {"responseMimeType": "application/json"},
         }
         dead_keys = set()
@@ -447,14 +550,59 @@ def generate_thumbnail_image(
     out_path: Path,
     video_path: Optional[Path] = None,
     duration: float = 0.0,
+    frame_b64: str = "",
+    story_hint: str = "",
+    title_hint: str = "",
+    mode: str = "ai",  # ai | frame
 ) -> dict:
     """
-    Generate a 16:9 thumbnail image using Gemini image models from the yt-package prompt.
-    Automatically falls back to rendering a high-contrast video-frame / graphic thumbnail if Gemini quota is exhausted.
+    Generate a 16:9 thumbnail image grounded in actual video frame(s) and story context.
+    Supports 'frame' mode (crisp captured video frame + optional text overlay) or 'ai' mode
+    (Gemini vision prompt refinement -> Gemini image / free Pollinations AI -> video frame fallback).
     """
+    if mode == "frame" and frame_b64:
+        from PIL import Image, ImageDraw, ImageEnhance, ImageFont
+
+        raw_bytes = base64.b64decode(frame_b64.split(",", 1)[-1].strip())
+        im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+        im = im.resize((1280, 720), Image.Resampling.LANCZOS)
+        im = ImageEnhance.Contrast(im).enhance(1.12)
+        im = ImageEnhance.Color(im).enhance(1.16)
+        words = " ".join((thumb_text or "").strip().split()[:3]).upper()
+        if words:
+            draw = ImageDraw.Draw(im)
+            font = None
+            for fp in (
+                "C:/Windows/Fonts/impact.ttf",
+                "C:/Windows/Fonts/arialbd.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            ):
+                if Path(fp).exists():
+                    try:
+                        font = ImageFont.truetype(fp, 92)
+                        break
+                    except Exception:
+                        pass
+            if font is None:
+                font = ImageFont.load_default()
+            bbox = draw.textbbox((0, 0), words, font=font)
+            tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+            tx, ty = max(48, (1280 - tw) // 2), 720 - th - 56
+            draw.text((tx + 5, ty + 5), words, font=font, fill=(0, 0, 0))
+            draw.text((tx, ty), words, font=font, fill=(255, 230, 0))
+        final_jpg = out_path.with_suffix(".jpg")
+        im.save(str(final_jpg), quality=94)
+        return {"path": final_jpg, "source": "video-frame", "warning": ""}
+
+    # Ground the prompt visually against actual video frame(s) + transcript when available
+    frames = [frame_b64] if frame_b64 else _extract_video_keyframes_b64(video_path, duration=duration, max_frames=2)
+    grounded_prompt = refine_visual_thumb_prompt(
+        prompt, title=title_hint or prompt, gemini_keys=gemini_keys, frames_b64=frames, story_hint=story_hint
+    )
+
     full_prompt = (
-        f"{prompt.strip()}\n"
-        f"Style: viral high-CTR 16:9 YouTube thumbnail, crisp focal point, dramatic contrast, "
+        f"{grounded_prompt.strip()}\n"
+        f"Style: 16:9 YouTube thumbnail, crisp focal point, dramatic contrast, "
         f"clean composition. Do not include random garbled text."
     )
     body = {
@@ -498,6 +646,7 @@ def generate_thumbnail_image(
                             return {
                                 "path": final_path,
                                 "source": f"gemini:{model}",
+                                "prompt_used": grounded_prompt,
                                 "warning": "",
                             }
                 except urllib.error.HTTPError as he:
@@ -514,12 +663,12 @@ def generate_thumbnail_image(
                 except Exception as exc:
                     last_err = str(exc)
 
-    # Free AI Art fallback (Pollinations) when Gemini API keys lack billing / image quota
+    # Free AI Art fallback (Pollinations) using visually grounded prompt
     try:
         from PIL import Image
 
-        clean_prompt = (prompt or thumb_text or "dramatic cinematic storytelling scene").strip()[:420]
-        encoded = urllib.parse.quote(clean_prompt + ", vibrant dark contrast 16:9 YouTube thumbnail artwork, no text")
+        clean_prompt = (grounded_prompt or prompt or thumb_text or "dramatic storytelling scene").strip()[:480]
+        encoded = urllib.parse.quote(clean_prompt + ", 16:9 YouTube thumbnail artwork, crisp detail, no text")
         seed = random.randint(10, 99999)
         for p_model in ("flux", "turbo"):
             p_url = f"https://image.pollinations.ai/prompt/{encoded}?width=1280&height=780&nologo=true&model={p_model}&seed={seed}"
@@ -530,20 +679,21 @@ def generate_thumbnail_image(
                     img_bytes = resp.read()
                 if "image" in ctype and len(img_bytes) > 8000:
                     im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
-                    # Crop bottom 10% to remove any provider badge cleanly, then center-crop/resize to 1280x720
+                    # Crop bottom 10% to remove any provider badge cleanly, then resize to 1280x720
                     w, h = im.size
                     crop_h = max(360, int(h * 0.90))
                     im = im.crop((0, 0, w, crop_h)).resize((1280, 720), Image.Resampling.LANCZOS)
                     final_jpg = out_path.with_suffix(".jpg")
                     im.save(str(final_jpg), quality=93)
                     warn = (
-                        "Gemini free API keys hit image quota (429/403); generated AI thumbnail via free Pollinations AI instead."
+                        "Gemini free API keys hit image quota (429/403); generated AI thumbnail from video context via Pollinations AI."
                         if last_err
                         else "No Gemini API key configured; generated AI thumbnail via free Pollinations AI."
                     )
                     return {
                         "path": final_jpg,
                         "source": f"pollinations:{p_model}",
+                        "prompt_used": grounded_prompt,
                         "warning": warn,
                     }
             except Exception as pexc:
@@ -561,5 +711,6 @@ def generate_thumbnail_image(
     return {
         "path": fallback_jpg,
         "source": "ffmpeg-fallback",
+        "prompt_used": grounded_prompt,
         "warning": warn,
     }

@@ -1261,6 +1261,7 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
                 target_lang_name=lang_name,
                 original_filename=orig_name,
                 gemini_keys=keys,
+                video_path=src_path,
             )
         except Exception:
             job["packaging"] = None
@@ -1507,6 +1508,7 @@ async def regenerate_youtube_packaging(job_id: str):
     duration = float(job.get("duration") or 60.0)
     orig_name = job.get("filename") or "video.mp4"
     loop = asyncio.get_running_loop()
+    vid_p = Path(job.get("output_path") or "")
     pkg = await loop.run_in_executor(
         None,
         lambda: yt_packaging.generate_youtube_packaging(
@@ -1515,6 +1517,7 @@ async def regenerate_youtube_packaging(job_id: str):
             target_lang_name=lang_name,
             original_filename=orig_name,
             gemini_keys=get_gemini_keys(),
+            video_path=vid_p if vid_p.exists() else None,
         ),
     )
     job["packaging"] = pkg
@@ -1585,6 +1588,7 @@ class CropRect(BaseModel):
 class VideoEditRequest(BaseModel):
     crop: Optional[CropRect] = None
     blur_boxes: List[BlurBox] = []
+    async_edit: bool = False
 
 
 def _run_ffmpeg_with_progress(
@@ -1697,22 +1701,53 @@ async def edit_job_video(job_id: str, req: VideoEditRequest):
     out_filename = f"edited_{job_id}_{uuid.uuid4().hex[:5]}.mp4"
     out_path = OUTPUTS_DIR / out_filename
     loop = asyncio.get_running_loop()
+
+    def _run_edit():
+        try:
+            res = _apply_video_edit_sync(in_path, out_path, req, job)
+            job.update({
+                "output_path": str(out_path),
+                "download_url": f"/media/dub/{out_filename}",
+                "size_mb": res["size_mb"],
+                "edit_status": "done",
+                "edit_progress": 100,
+                "edit_download_url": f"/media/dub/{out_filename}",
+                "edit_size_mb": res["size_mb"],
+                "edit_error": "",
+            })
+            return res
+        except Exception as exc:
+            job.update({
+                "edit_status": "error",
+                "edit_error": str(exc),
+                "edit_message": f"Edit failed: {exc}",
+            })
+            raise
+
+    if req.async_edit:
+        job.update({
+            "edit_status": "processing",
+            "edit_progress": 1,
+            "edit_message": "Starting blur/crop on server... 0%",
+            "edit_error": "",
+        })
+        loop.run_in_executor(None, _run_edit)
+        return {"ok": True, "async_edit": True, "edit_status": "processing"}
+
     try:
-        res = await loop.run_in_executor(None, _apply_video_edit_sync, in_path, out_path, req, job)
+        res = await loop.run_in_executor(None, _run_edit)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Edit failed: {exc}")
 
-    job.update({
-        "output_path": str(out_path),
-        "download_url": f"/media/dub/{out_filename}",
-        "size_mb": res["size_mb"],
-    })
     return {"ok": True, "download_url": job["download_url"], "size_mb": res["size_mb"]}
 
 
 class ThumbnailGenRequest(BaseModel):
     prompt: str = ""
     thumb_text: str = ""
+    frame_b64: str = ""
+    mode: str = "ai"  # ai | frame
+    title: str = ""
 
 
 @app.post("/api/dub/jobs/{job_id}/thumbnail")
@@ -1726,6 +1761,7 @@ async def generate_job_thumbnail(job_id: str, req: ThumbnailGenRequest):
     out_base = OUTPUTS_DIR / f"thumb_{job_id}_{uuid.uuid4().hex[:4]}"
     vid_path = Path(job.get("output_path") or "")
     duration = float(job.get("duration") or 0.0)
+    story_hint = " | ".join((s.get("text") or "").strip() for s in (job.get("all_segments") or [])[:16])[:700]
 
     loop = asyncio.get_running_loop()
     res = await loop.run_in_executor(
@@ -1737,6 +1773,10 @@ async def generate_job_thumbnail(job_id: str, req: ThumbnailGenRequest):
             out_path=out_base,
             video_path=vid_path if vid_path.exists() else None,
             duration=duration,
+            frame_b64=req.frame_b64,
+            story_hint=story_hint,
+            title_hint=req.title or pkg.get("title") or "",
+            mode=req.mode,
         ),
     )
     thumb_path: Path = res["path"]
@@ -1746,6 +1786,7 @@ async def generate_job_thumbnail(job_id: str, req: ThumbnailGenRequest):
     return {
         "thumbnail_url": thumb_url,
         "source": res["source"],
+        "prompt_used": res.get("prompt_used", prompt),
         "warning": res["warning"],
     }
 

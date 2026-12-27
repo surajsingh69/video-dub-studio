@@ -409,11 +409,16 @@
         <div class="bg-gray-50 border border-gray-200 rounded-xl p-3 space-y-2.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <label for="ytThumbPromptInput" class="text-xs font-bold text-gray-800">
-              <i class="fas fa-image text-amber-600 mr-1"></i> Thumbnail Prompt (YouTube Agent Skill)
+              <i class="fas fa-image text-amber-600 mr-1"></i> Thumbnail Prompt (Matches Video Style &amp; Story)
             </label>
-            <button type="button" id="genThumbBtn" onclick="generateThumbnail()" class="bg-amber-400 hover:bg-amber-500 text-gray-900 font-bold px-3 py-1.5 rounded-lg text-xs transition">
-              <i class="fas fa-sparkles mr-1"></i> Generate Image (Gemini)
-            </button>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button type="button" id="useFrameThumbBtn" onclick="generateThumbnail('frame')" class="bg-white hover:bg-gray-50 border border-gray-300 text-gray-800 font-bold px-2.5 py-1.5 rounded-lg text-xs transition" title="Seek video player above to the best scene and click to use it as thumbnail">
+                <i class="fas fa-film mr-1 text-sky-600"></i> Use Video Scene
+              </button>
+              <button type="button" id="genThumbBtn" onclick="generateThumbnail('ai')" class="bg-amber-400 hover:bg-amber-500 text-gray-900 font-bold px-3 py-1.5 rounded-lg text-xs transition">
+                <i class="fas fa-sparkles mr-1"></i> Generate AI Thumbnail
+              </button>
+            </div>
           </div>
           <textarea id="ytThumbPromptInput" rows="2" class="w-full rounded-xl border border-gray-300 p-2 text-xs bg-white focus:outline-none focus:border-amber-500"></textarea>
           <div id="ytThumbPreviewWrap" class="hidden space-y-2">
@@ -846,23 +851,50 @@
       if (ev.data.ytConnected || ev.data.ytOAuthCode) refreshYouTubeStatus();
     });
 
-    async function generateThumbnail() {
+    function captureCurrentVideoFrameB64() {
+      try {
+        const vid = document.getElementById('resultVideo');
+        if (!vid || !vid.videoWidth || !vid.videoHeight) return '';
+        const c = document.createElement('canvas');
+        const tw = Math.min(1280, vid.videoWidth);
+        const th = Math.round(tw * (vid.videoHeight / vid.videoWidth));
+        c.width = tw;
+        c.height = th;
+        c.getContext('2d').drawImage(vid, 0, 0, tw, th);
+        return c.toDataURL('image/jpeg', 0.86);
+      } catch (e) {
+        return '';
+      }
+    }
+
+    async function generateThumbnail(mode = 'ai') {
       if (!currentJobId) return alert('Finish dubbing a video first.');
       const btn = document.getElementById('genThumbBtn');
+      const fBtn = document.getElementById('useFrameThumbBtn');
       const statusEl = document.getElementById('ytThumbStatus');
       btn.disabled = true;
-      btn.innerHTML = '<i class="fas fa-spinner fa-spin mr-1"></i> Generating...';
+      fBtn.disabled = true;
+      if (mode === 'frame') {
+        fBtn.innerHTML = '<i class="fas fa-spinner fa-spin mr-1"></i> Capturing...';
+      } else {
+        btn.innerHTML = '<i class="fas fa-spinner fa-spin mr-1"></i> Reading Video &amp; Generating...';
+      }
       try {
+        const frame_b64 = captureCurrentVideoFrameB64();
         const res = await fetch(`/api/dub/jobs/${currentJobId}/thumbnail`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             prompt: document.getElementById('ytThumbPromptInput').value,
-            thumb_text: document.getElementById('ytThumbInput').value
+            thumb_text: document.getElementById('ytThumbInput').value,
+            title: document.getElementById('ytTitleInput').value,
+            frame_b64,
+            mode
           })
         });
         const d = await res.json();
         if (!res.ok) throw new Error(d.detail || 'Thumbnail generation failed');
+        if (d.prompt_used) document.getElementById('ytThumbPromptInput').value = d.prompt_used;
         const cacheUrl = `${d.thumbnail_url}?t=${Date.now()}`;
         document.getElementById('ytThumbImg').src = cacheUrl;
         document.getElementById('ytThumbDownload').href = d.thumbnail_url;
@@ -872,7 +904,9 @@
         alert(err.message || 'Thumbnail generation failed');
       } finally {
         btn.disabled = false;
-        btn.innerHTML = '<i class="fas fa-sparkles mr-1"></i> Generate Image (Gemini)';
+        fBtn.disabled = false;
+        fBtn.innerHTML = '<i class="fas fa-film mr-1 text-sky-600"></i> Use Video Scene';
+        btn.innerHTML = '<i class="fas fa-sparkles mr-1"></i> Generate AI Thumbnail';
       }
     }
 
@@ -1243,6 +1277,47 @@
       lastBlobFile = null;
     }
 
+    async function runServerEditAsync(jobId, payload, onProgress) {
+      const startRes = await fetch(`/api/dub/jobs/${jobId}/edit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, async_edit: true })
+      });
+      const startData = await startRes.json();
+      if (!startRes.ok) throw new Error(startData.detail || 'Could not start blur/crop');
+      if (!startData.async_edit) return startData;
+
+      let errStreak = 0;
+      while (true) {
+        await new Promise(r => setTimeout(r, 1400));
+        try {
+          const jr = await fetch(`/api/dub/jobs/${jobId}`, { cache: 'no-store' });
+          if (!jr.ok) throw new Error(`HTTP ${jr.status}`);
+          errStreak = 0;
+          const job = await jr.json();
+          if (onProgress && (job.edit_message || job.edit_progress)) {
+            onProgress(job.edit_message || `Applying blur/crop... ${job.edit_progress || 0}%`, job.edit_progress || 0);
+          }
+          if (job.edit_status === 'done') {
+            return {
+              ok: true,
+              download_url: job.edit_download_url || job.download_url,
+              size_mb: job.edit_size_mb || job.size_mb
+            };
+          }
+          if (job.edit_status === 'error') {
+            throw new Error(job.edit_error || job.edit_message || 'Server edit failed');
+          }
+        } catch (err) {
+          if (err.message && !err.message.startsWith('HTTP') && err.name !== 'TypeError') {
+            throw err;
+          }
+          errStreak++;
+          if (errStreak >= 12) throw err;
+        }
+      }
+    }
+
     async function applyVideoEdits() {
       if (!currentJobId) return alert('Dub a video first.');
       if (!cropRect && blurBoxes.length === 0) return alert('Draw a crop area or at least one blur box first.');
@@ -1253,32 +1328,17 @@
       try {
         await ensureServerMp4Attached((msg) => { summary.innerText = msg; });
         summary.innerText = 'Applying fast multi-core blur/crop on server...';
-        let editPoll = setInterval(async () => {
-          try {
-            const er = await fetch(`/api/dub/jobs/${currentJobId}`);
-            if (er.ok) {
-              const ej = await er.json();
-              if (ej.edit_message) summary.innerText = ej.edit_message;
-            }
-          } catch (e) {}
-        }, 1200);
-        let res;
-        try {
-          res = await fetch(`/api/dub/jobs/${currentJobId}/edit`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ crop: cropRect, blur_boxes: blurBoxes })
-          });
-        } finally {
-          clearInterval(editPoll);
-        }
-        const d = await res.json();
-        if (!res.ok) throw new Error(d.detail || 'Edit failed');
+        const d = await runServerEditAsync(
+          currentJobId,
+          { crop: cropRect, blur_boxes: blurBoxes },
+          (msg) => { summary.innerText = msg; }
+        );
 
         if (lastBlobUrl) {
           URL.revokeObjectURL(lastBlobUrl);
           lastBlobUrl = '';
         }
+        const bustUrl = `${d.download_url}?t=${Date.now()}`;
         const rv = document.getElementById('resultVideo');
         rv.onloadeddata = () => { if (!document.getElementById('editorPanel').classList.contains('hidden')) grabVideoFrame(); };
         rv.src = bustUrl;
@@ -1482,28 +1542,14 @@
                 const bandBox = bands[captionBlurBand] || bands.bottom;
                 await ensureServerMp4Attached((m) => { document.getElementById('progressMsg').innerText = m; });
                 document.getElementById('progressMsg').innerText = `Applying fast ${captionBlurBand} caption blur on server...`;
-                let blurPoll = setInterval(async () => {
-                  try {
-                    const br = await fetch(`/api/dub/jobs/${data.job_id}`);
-                    if (br.ok) {
-                      const bj = await br.json();
-                      if (bj.edit_message) document.getElementById('progressMsg').innerText = bj.edit_message;
-                      if (bj.edit_progress) document.getElementById('progressBar').style.width = `${bj.edit_progress}%`;
-                    }
-                  } catch (e) {}
-                }, 1200);
-                let editRes;
-                try {
-                  editRes = await fetch(`/api/dub/jobs/${data.job_id}/edit`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ crop: null, blur_boxes: [bandBox] })
-                  });
-                } finally {
-                  clearInterval(blurPoll);
-                }
-                const editData = await editRes.json();
-                if (!editRes.ok) throw new Error(editData.detail || 'Server caption blur failed');
+                const editData = await runServerEditAsync(
+                  data.job_id,
+                  { crop: null, blur_boxes: [bandBox] },
+                  (msg, pct) => {
+                    document.getElementById('progressMsg').innerText = msg;
+                    if (pct) document.getElementById('progressBar').style.width = `${pct}%`;
+                  }
+                );
                 document.getElementById('resultVideo').src = `${editData.download_url}?t=${Date.now()}`;
                 document.getElementById('downloadLink').href = `${editData.download_url}?download=1`;
                 document.getElementById('downloadLink').removeAttribute('download');
