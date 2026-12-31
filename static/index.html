@@ -150,15 +150,42 @@
           <button type="button" id="genderAutoBtn" onclick="setGender('auto')" class="btn-choice active flex-1 py-2 px-2 rounded-xl text-xs whitespace-nowrap" title="Automatically matches male and female speakers">Auto (Match)</button>
           <button type="button" id="genderMaleBtn" onclick="setGender('male')" class="btn-choice flex-1 py-2 rounded-xl text-xs">Male</button>
           <button type="button" id="genderFemaleBtn" onclick="setGender('female')" class="btn-choice flex-1 py-2 rounded-xl text-xs">Female</button>
-          <select id="voiceEngine" onchange="refreshKeys()" class="rounded-xl border border-gray-300 px-2.5 py-2 text-xs font-semibold bg-white">
-            <option value="edge" selected>Unlimited Free (Edge Neural • ∞)</option>
-            <option value="gemini">Gemini AI (Best • Auto-Fallback ∞)</option>
+          <select id="voiceEngine" onchange="onVoiceEngineChange()" class="rounded-xl border border-gray-300 px-2.5 py-2 text-xs font-semibold bg-white">
+            <option value="edge" selected>Natural Free (Edge Neural • ∞)</option>
+            <option value="chatterbox">Voice Clone AI (Chatterbox • Sample/Auto)</option>
+            <option value="kokoro">Custom Voice Tensor (.pt / Kokoro)</option>
+            <option value="rvc">Custom RVC Voice Model (.pth)</option>
+            <option value="gemini">Gemini AI (Auto-Fallback ∞)</option>
           </select>
         </div>
-        <label class="flex items-center gap-2 text-[11px] font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 cursor-pointer select-none">
-          <input id="expressiveDubToggle" type="checkbox" checked class="accent-amber-600 rounded" />
-          <span><i class="fas fa-masks-theater text-amber-600 mr-1"></i><strong>Voice Artist Mode</strong> — matches speaker frequency (pitch), emotion &amp; energy</span>
-        </label>
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+          <label class="flex items-center gap-2 cursor-pointer select-none">
+            <input id="expressiveDubToggle" type="checkbox" checked class="accent-amber-600 rounded" />
+            <span><i class="fas fa-masks-theater text-amber-600 mr-1"></i><strong>Voice Artist Mode</strong> — warm human phrasing, emotion &amp; sync</span>
+          </label>
+          <button type="button" onclick="toggleVoiceCloneDrawer()" class="text-amber-700 hover:text-amber-900 font-bold underline">
+            <i class="fas fa-microphone-lines mr-1"></i>Clone / Upload Model
+          </button>
+        </div>
+        <div id="voiceClonePanel" class="hidden rounded-xl border border-amber-200 bg-amber-50/60 p-2.5 space-y-2 text-xs">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="font-bold text-gray-800"><i class="fas fa-wave-square text-amber-600 mr-1"></i>Voice Clone Reference or Custom Model</span>
+            <span id="voiceCloneStatus" class="text-[11px] text-gray-500">Supports .wav/.mp3 (5–15s) or .pth/.pt/.zip</span>
+          </div>
+          <div class="flex flex-wrap gap-2 items-center">
+            <select id="cloneVoiceSelect" class="flex-1 min-w-[180px] rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs font-semibold bg-white">
+              <option value="auto">Auto-Clone Original Video Speakers</option>
+            </select>
+            <label class="cursor-pointer rounded-lg bg-amber-500 hover:bg-amber-600 text-white font-bold px-2.5 py-1.5 text-[11px] transition whitespace-nowrap">
+              <i class="fas fa-upload mr-1"></i>Upload Voice / Model
+              <input id="voiceUploadInput" type="file" accept=".wav,.mp3,.m4a,.ogg,.flac,.pth,.pt,.zip" class="hidden" onchange="uploadClonedVoice(this.files[0])" />
+            </label>
+            <button type="button" id="deleteVoiceBtn" onclick="deleteSelectedVoice()" class="hidden rounded-lg border border-red-200 text-red-600 hover:bg-red-50 px-2 py-1.5 text-[11px] font-semibold" title="Remove saved voice">
+              <i class="fas fa-trash"></i>
+            </button>
+          </div>
+          <p class="text-[10px] text-gray-500 leading-snug">Tip: Upload a 5–15s clean audio clip (<strong>.wav/.mp3</strong>) for instant multilingual zero-shot cloning, or upload a custom <strong>.pt</strong> / <strong>.pth</strong> (RVC) voice bundle.</p>
+        </div>
       </div>
     </section>
 
@@ -1124,6 +1151,92 @@
       }
     }
 
+    function toggleVoiceCloneDrawer(forceShow) {
+      const p = document.getElementById('voiceClonePanel');
+      if (!p) return;
+      if (forceShow === true) p.classList.remove('hidden');
+      else p.classList.toggle('hidden');
+    }
+
+    function onVoiceEngineChange() {
+      const engine = document.getElementById('voiceEngine').value;
+      if (engine === 'chatterbox' || engine === 'kokoro' || engine === 'rvc') {
+        toggleVoiceCloneDrawer(true);
+      }
+      refreshKeys();
+    }
+
+    async function loadSavedVoices(selectId) {
+      try {
+        const res = await fetch('/api/voice/list');
+        if (!res.ok) return;
+        const data = await res.json();
+        const sel = document.getElementById('cloneVoiceSelect');
+        if (!sel) return;
+        const prev = selectId || sel.value || 'auto';
+        sel.innerHTML = '<option value="auto">Auto-Clone Original Video Speakers</option>';
+        (data.voices || []).forEach((v) => {
+          const opt = document.createElement('option');
+          opt.value = v.voice_id;
+          const badge = v.kind === 'rvc_pth' ? '.pth RVC' : (v.kind === 'kokoro_pt' ? '.pt Kokoro' : `${v.duration_s || '?'}s Clone`);
+          opt.textContent = `${v.name} (${badge})`;
+          sel.appendChild(opt);
+        });
+        if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+        const delBtn = document.getElementById('deleteVoiceBtn');
+        if (delBtn) delBtn.classList.toggle('hidden', sel.value === 'auto');
+        sel.onchange = () => {
+          if (delBtn) delBtn.classList.toggle('hidden', sel.value === 'auto');
+        };
+      } catch (e) {}
+    }
+
+    async function uploadClonedVoice(file) {
+      if (!file) return;
+      const statusEl = document.getElementById('voiceCloneStatus');
+      const suggested = file.name.replace(/\.[^.]+$/, '');
+      const customName = prompt('Name this voice clone / model:', suggested);
+      if (customName === null) {
+        document.getElementById('voiceUploadInput').value = '';
+        return;
+      }
+      statusEl.innerText = `Uploading ${file.name}...`;
+      try {
+        const res = await fetch('/api/voice/upload', {
+          method: 'POST',
+          headers: {
+            'X-File-Name': encodeURIComponent(file.name),
+            'X-Voice-Name': encodeURIComponent(customName.trim() || suggested),
+            'X-Voice-Gender': voiceGender,
+          },
+          body: file,
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Upload failed');
+        statusEl.innerText = data.ready_note || 'Saved!';
+        if (data.engine_hint) {
+          document.getElementById('voiceEngine').value = data.engine_hint;
+        }
+        await loadSavedVoices(data.voice_id);
+        refreshKeys();
+      } catch (err) {
+        statusEl.innerText = err.message || 'Upload failed';
+        alert(err.message || 'Could not upload voice clone/model');
+      } finally {
+        document.getElementById('voiceUploadInput').value = '';
+      }
+    }
+
+    async function deleteSelectedVoice() {
+      const sel = document.getElementById('cloneVoiceSelect');
+      if (!sel || !sel.value || sel.value === 'auto') return;
+      if (!confirm('Delete this saved voice clone/model?')) return;
+      try {
+        await fetch(`/api/voice/${encodeURIComponent(sel.value)}`, { method: 'DELETE' });
+        await loadSavedVoices('auto');
+      } catch (e) {}
+    }
+
     function toggleKeysDrawer() {
       document.getElementById('keysDrawer').classList.toggle('hidden');
     }
@@ -1135,11 +1248,17 @@
         const engine = document.getElementById('voiceEngine').value;
         if (engine === 'edge') {
           document.getElementById('keysBannerText').innerText =
-            '∞ Unlimited generation active (Edge Neural) — dub unlimited videos with zero daily limits or API keys!';
+            '∞ Natural Free Mode active (Edge Neural + native pace sync) — unlimited human-paced dubbing with zero daily limits!';
+        } else if (engine === 'chatterbox') {
+          document.getElementById('keysBannerText').innerText =
+            '🎙️ Voice Clone AI active — clones speakers from your uploaded voice sample or original video (caches models on D: drive).';
+        } else if (engine === 'kokoro' || engine === 'rvc') {
+          document.getElementById('keysBannerText').innerText =
+            '🎛️ Custom Voice Model mode active — uses your uploaded voice model (.pt / .pth) with automatic Edge Neural fallback.';
         } else {
           document.getElementById('keysBannerText').innerText = st.count > 0
-            ? `About ${st.approx_calls} Gemini voice calls/day (${st.count} key${st.count > 1 ? 's' : ''}) — automatically falls back to ∞ Unlimited Edge Neural when quota runs out.`
-            : 'No Gemini keys added yet — will use ∞ Unlimited Edge Neural automatically (or add free Gemini keys for Gemini voices).';
+            ? `About ${st.approx_calls} Gemini voice calls/day (${st.count} key${st.count > 1 ? 's' : ''}) — automatically falls back to ∞ Natural Edge Neural when quota runs out.`
+            : 'No Gemini keys added yet — will use ∞ Natural Edge Neural automatically (or add free Gemini keys for Gemini voices).';
         }
       } catch (e) {}
     }
@@ -1507,6 +1626,7 @@
           target_lang: document.getElementById('targetLang').value,
           voice_gender: voiceGender,
           voice_engine: document.getElementById('voiceEngine').value,
+          clone_voice_id: document.getElementById('cloneVoiceSelect')?.value || 'auto',
           bg_mode: bgMode,
           audio_only: uploadedAudioOnly,
           caption_blur: captionBlurBand !== 'off',
@@ -1656,6 +1776,7 @@
 
     document.addEventListener('DOMContentLoaded', () => {
       refreshKeys();
+      loadSavedVoices();
       refreshYouTubeStatus();
       initEditorCanvasEvents();
       checkSessionHealth();

@@ -21,6 +21,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+import voice_cloner
 import youtube_uploader
 import yt_packaging
 
@@ -83,6 +84,9 @@ def resolve_bgm_path(bgm_preset: str, bgm_upload_id: str = "") -> Optional[Path]
 os.environ["TEMP"] = str(TEMP_DIR)
 os.environ["TMP"] = str(TEMP_DIR)
 os.environ["TMPDIR"] = str(TEMP_DIR)
+os.environ["HF_HOME"] = str(CACHE_DIR / "hf_cache")
+os.environ["HUGGINGFACE_HUB_CACHE"] = str(CACHE_DIR / "hf_cache")
+os.environ["TORCH_HOME"] = str(CACHE_DIR / "torch_cache")
 os.environ["HF_HOME"] = str(CACHE_DIR / "huggingface")
 os.environ["HUGGINGFACE_HUB_CACHE"] = str(CACHE_DIR / "huggingface")
 os.environ["TORCH_HOME"] = str(CACHE_DIR / "torch")
@@ -184,7 +188,8 @@ class StartDubRequest(BaseModel):
     upload_id: str
     target_lang: str = "hi"
     voice_gender: str = "auto"  # auto | male | female
-    voice_engine: str = "edge"  # edge | gemini
+    voice_engine: str = "edge"  # edge | chatterbox | kokoro | rvc | gemini
+    clone_voice_id: str = ""  # "" | "auto" | uploaded voice_id
     bg_mode: str = "keep"  # keep | remove
     burn_subtitles: bool = False
     audio_only: bool = False
@@ -197,6 +202,19 @@ class StartDubRequest(BaseModel):
 
 
 _FAST_VENC_ARGS: Optional[List[str]] = None
+_HAS_RUBBERBAND: Optional[bool] = None
+
+
+def _has_rubberband() -> bool:
+    """Detect whether the runtime FFmpeg build supports formant-preserving librubberband time-scaling."""
+    global _HAS_RUBBERBAND
+    if _HAS_RUBBERBAND is None:
+        try:
+            out = subprocess.run(["ffmpeg", "-hide_banner", "-filters"], capture_output=True, text=True, timeout=6).stdout
+            _HAS_RUBBERBAND = " rubberband " in out
+        except Exception:
+            _HAS_RUBBERBAND = False
+    return _HAS_RUBBERBAND
 
 
 def _get_fast_video_enc_args() -> List[str]:
@@ -371,17 +389,19 @@ def translate_segments_batch(segments: List[dict], target_lang: str, keys: List[
 
     def _translate_one_batch(batch_idx: int, chunk_items: List[tuple]) -> tuple:
         if keys:
+            cps = 6.5 if target_lang in ("ja", "ko") else (13.0 if target_lang in ("hi", "mr", "bn", "ta", "te", "ur", "ar") else 14.5)
             indexed = {
                 str(i): {
                     "dur": f"{max(0.4, float(segments[orig_i]['end']) - float(segments[orig_i]['start'])):.1f}s",
+                    "max_chars": max(12, int(round(max(0.4, float(segments[orig_i]["end"]) - float(segments[orig_i]["start"])) * cps))),
                     "line": txt,
                 }
                 for i, (orig_i, txt) in enumerate(chunk_items)
             }
             prompt = (
                 f"You are an expert voice-acting & dubbing script adapter for storytelling and manhwa videos. "
-                f"For EVERY numbered entry (which gives target speaking length 'dur' and original 'line'):\n"
-                f"1. Translate naturally into spoken, emotional {lang_name} that feels vivid when acted aloud AND matches the target speaking duration 'dur' closely so mouth/scene visual timing stays in exact sync (keep concise, no extra padding words).\n"
+                f"For EVERY numbered entry (which gives target speaking length 'dur', recommended 'max_chars', and original 'line'):\n"
+                f"1. Translate naturally into spoken, emotional {lang_name} that sounds vivid and human when acted aloud, staying near or under 'max_chars' characters so the voice actor speaks at a natural pace matching 'dur' without rushing.\n"
                 f"2. Fix obvious speech-recognition typos if clear from context, keep expressive punctuation (! ? ... ,), and NEVER leave English lines untranslated except character names or RPG ranks (like S-Rank).\n"
                 f"3. Tag each line's acting delivery 'emotion' as ONE of: neutral, dramatic, excited, tense, angry, sad, whisper, hopeful.\n"
                 f"Return ONLY a JSON object mapping \"0\"..\"{len(chunk_items) - 1}\" to {{\"text\": \"...\", \"emotion\": \"...\"}}:\n"
@@ -496,50 +516,40 @@ def translate_segments_batch(segments: List[dict], target_lang: str, keys: List[
 
 def _trim_silence_af() -> str:
     return (
-        "silenceremove=start_periods=1:start_threshold=-45dB,"
-        "areverse,silenceremove=start_periods=1:start_duration=0.02:start_threshold=-45dB,areverse"
+        "silenceremove=start_periods=1:start_threshold=-48dB,"
+        "areverse,silenceremove=start_periods=1:start_duration=0.025:start_threshold=-48dB,areverse"
     )
 
 
 _EMOTION_DELIVERY = {
-    "neutral":  {"pitch_hz": 0,  "rate_pct": 2,   "gain_db": 0.0,  "dir": "natural, clear storyteller"},
-    "dramatic": {"pitch_hz": -3, "rate_pct": -5,  "gain_db": 0.8,  "dir": "deep, cinematic, dramatic gravitas with weighted pauses"},
-    "excited":  {"pitch_hz": 8,  "rate_pct": 9,   "gain_db": 1.6,  "dir": "high-energy, amazed, bright excitement"},
-    "tense":    {"pitch_hz": -4, "rate_pct": 3,   "gain_db": 0.4,  "dir": "urgent, suspenseful, gripped tension"},
-    "angry":    {"pitch_hz": -3, "rate_pct": 7,   "gain_db": 2.0,  "dir": "intense, fierce, forceful anger and determination"},
-    "sad":      {"pitch_hz": -7, "rate_pct": -8,  "gain_db": -1.8, "dir": "soft, heartbroken, aching sorrow"},
-    "whisper":  {"pitch_hz": -4, "rate_pct": -10, "gain_db": -4.2, "dir": "quiet, hushed, breathy secretive whisper"},
-    "hopeful":  {"pitch_hz": 4,  "rate_pct": 0,   "gain_db": 0.5,  "dir": "warm, inspiring, heartfelt hope"},
+    "neutral":  {"pitch_hz": 0,  "rate_pct": 1,  "gain_db": 0.0,  "dir": "natural, warm, clear storyteller"},
+    "dramatic": {"pitch_hz": -2, "rate_pct": -4, "gain_db": 0.6,  "dir": "cinematic, grounded gravitas with natural pauses"},
+    "excited":  {"pitch_hz": 4,  "rate_pct": 6,  "gain_db": 1.2,  "dir": "energetic, amazed, bright excitement"},
+    "tense":    {"pitch_hz": -2, "rate_pct": 2,  "gain_db": 0.4,  "dir": "urgent, suspenseful, gripped tension"},
+    "angry":    {"pitch_hz": -2, "rate_pct": 5,  "gain_db": 1.4,  "dir": "intense, fierce, forceful determination"},
+    "sad":      {"pitch_hz": -4, "rate_pct": -6, "gain_db": -1.4, "dir": "soft, heartbroken, aching sorrow"},
+    "whisper":  {"pitch_hz": -3, "rate_pct": -7, "gain_db": -2.8, "dir": "quiet, hushed, close secretive whisper"},
+    "hopeful":  {"pitch_hz": 3,  "rate_pct": 0,  "gain_db": 0.4,  "dir": "warm, inspiring, heartfelt hope"},
 }
 
 
 def _voice_artist_af(seg: Optional[dict], base_sr: int = 48000, shift_pitch: bool = False, expressive: bool = True) -> str:
-    """Build studio voice-artist EQ, compression, energy & frequency-matching FFmpeg filter."""
+    """Build clean, warm studio vocal mastering FFmpeg filter without synthetic pitch/metallic artifacts."""
     trim = _trim_silence_af()
     if not expressive or not seg:
-        return trim
+        return f"{trim},highpass=f=75"
     emo = seg.get("emotion", "neutral")
     spec = _EMOTION_DELIVERY.get(emo, _EMOTION_DELIVERY["neutral"])
     rel_db = float(seg.get("rel_db", 0.0) or 0.0)
-    # Combine original speaker intensity with emotion intensity, softly clamped so dialogue always stays clear
-    gain_db = max(-5.0, min(3.2, rel_db * 0.50 + spec["gain_db"]))
+    gain_db = max(-3.5, min(2.2, rel_db * 0.35 + spec["gain_db"]))
 
     chain = [trim]
-    if shift_pitch:
-        gender = seg.get("gender", "male")
-        base_f0 = 212.0 if gender == "female" else 124.0
-        f0 = float(seg.get("f0_hz") or base_f0)
-        ratio = max(0.91, min(1.10, f0 / base_f0))
-        if abs(ratio - 1.0) >= 0.03:
-            target_rate = int(round(base_sr * ratio))
-            chain.append(f"asetrate={target_rate},aresample=48000,atempo={1.0 / ratio:.4f}")
-
     if emo == "whisper":
-        chain.append("highpass=f=170,equalizer=f=4200:t=q:w=1.0:g=2.5")
+        chain.append("highpass=f=135")
     else:
-        chain.append("highpass=f=85,equalizer=f=180:t=q:w=1.2:g=1.4,equalizer=f=3200:t=q:w=1.0:g=1.8")
+        chain.append("highpass=f=75")
 
-    chain.append("acompressor=threshold=-20dB:ratio=2.6:attack=8:release=110:makeup=1.5")
+    chain.append("acompressor=threshold=-18dB:ratio=1.55:attack=14:release=140:makeup=1.1")
     if abs(gain_db) >= 0.3:
         chain.append(f"volume={gain_db:.2f}dB")
     return ",".join(chain)
@@ -686,6 +696,7 @@ def tts_edge_segment(
     out_wav: Path,
     seg: Optional[dict] = None,
     expressive: bool = True,
+    target_dur: Optional[float] = None,
 ):
     import edge_tts
 
@@ -701,42 +712,40 @@ def tts_edge_segment(
     emo = (seg or {}).get("emotion", "neutral")
     spec = _EMOTION_DELIVERY.get(emo, _EMOTION_DELIVERY["neutral"])
     pitch_hz = 0
-    rate_pct = 5
+    rate_pct = 2
     if expressive and seg:
         base_delta = int(round(float(seg.get("pitch_delta_hz", 0) or 0)))
-        pitch_hz = max(-22, min(24, base_delta + spec["pitch_hz"]))
+        # Keep neural pitch shifts subtle (-6..+6 Hz) so voices retain natural human formants
+        pitch_hz = max(-6, min(6, base_delta + spec["pitch_hz"]))
         pace_wps = float(seg.get("pace_wps", 2.5) or 2.5)
-        pace_adj = int(round((pace_wps - 2.5) * 4.5))
-        rate_pct = max(-14, min(16, spec["rate_pct"] + max(-6, min(8, pace_adj))))
+        pace_adj = int(round((pace_wps - 2.5) * 3.0))
+        rate_pct = max(-10, min(12, spec["rate_pct"] + max(-4, min(6, pace_adj))))
 
-    rate_arg = f"{rate_pct:+d}%"
-    pitch_arg = f"{pitch_hz:+d}Hz"
+    def _synth_edge_attempt(r_pct: int, p_hz: int) -> bool:
+        r_arg = f"{r_pct:+d}%"
+        p_arg = f"{p_hz:+d}Hz"
 
-    async def _run(use_prosody: bool):
-        if use_prosody and expressive:
-            coro = edge_tts.Communicate(clean_text, voice, rate=rate_arg, pitch=pitch_arg).save(str(tmp_mp3))
-        else:
-            coro = edge_tts.Communicate(clean_text, voice, rate="+4%").save(str(tmp_mp3))
-        await asyncio.wait_for(coro, timeout=18.0)
+        async def _run(include_pitch: bool):
+            kwargs = {"rate": r_arg}
+            if include_pitch and abs(p_hz) >= 2:
+                kwargs["pitch"] = p_arg
+            coro = edge_tts.Communicate(clean_text, voice, **kwargs).save(str(tmp_mp3))
+            await asyncio.wait_for(coro, timeout=18.0)
 
-    last_err = None
-    ok = False
-    used_edge_prosody = False
-    for attempt in range(3):
-        loop = asyncio.new_event_loop()
-        try:
-            use_p = (attempt == 0)
-            loop.run_until_complete(_run(use_prosody=use_p))
-            if tmp_mp3.exists() and tmp_mp3.stat().st_size > 100:
-                ok = True
-                used_edge_prosody = use_p and expressive
-                break
-        except Exception as exc:
-            last_err = exc
-            time.sleep(0.5 * (attempt + 1))
-        finally:
-            loop.close()
+        for attempt in range(3):
+            loop = asyncio.new_event_loop()
+            try:
+                # Edge neural sometimes rejects standalone pitch changes; retry cleanly with rate-only if attempt 0 fails
+                loop.run_until_complete(_run(include_pitch=(attempt == 0 and expressive)))
+                if tmp_mp3.exists() and tmp_mp3.stat().st_size > 100:
+                    return True
+            except Exception:
+                time.sleep(0.45 * (attempt + 1))
+            finally:
+                loop.close()
+        return False
 
+    ok = _synth_edge_attempt(rate_pct, pitch_hz)
     if not ok:
         try:
             tts_google_fallback(clean_text, target_lang, tmp_mp3)
@@ -751,20 +760,39 @@ def tts_edge_segment(
             tmp_mp3.unlink()
         return
 
-    # Edge MP3 decodes at 24kHz natively; apply FFmpeg voice-artist EQ/energy mastering (and pitch shift if fallback ran)
-    af_chain = _voice_artist_af(seg, base_sr=24000, shift_pitch=(expressive and not used_edge_prosody), expressive=expressive)
-    subprocess.run(
-        [
-            "ffmpeg", "-y", "-v", "error",
-            "-threads", "1",
-            "-i", str(tmp_mp3),
-            "-af", af_chain,
-            "-ar", "48000", "-ac", "2",
-            str(out_wav),
-        ],
-        check=True,
-        timeout=25,
-    )
+    af_chain = _voice_artist_af(seg, base_sr=24000, shift_pitch=False, expressive=expressive)
+
+    def _decode_to_wav():
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-threads", "1",
+                "-i", str(tmp_mp3),
+                "-af", af_chain,
+                "-ar", "48000", "-ac", "2",
+                str(out_wav),
+            ],
+            check=True,
+            timeout=25,
+        )
+
+    _decode_to_wav()
+
+    # If the translated line ran noticeably longer than target_dur, adapt Edge Neural's native speaking rate
+    # instead of forcing heavy FFmpeg time compression (which creates metallic/robotic distortion).
+    if target_dur and target_dur >= 0.45 and out_wav.exists():
+        try:
+            with wave.open(str(out_wav), "rb") as wchk:
+                cur_dur = wchk.getnframes() / float(wchk.getframerate() or 48000)
+            if cur_dur > target_dur * 1.14:
+                needed_scale = cur_dur / max(0.35, target_dur * 0.98)
+                calibrated_rate = int(round(((1.0 + rate_pct / 100.0) * needed_scale - 1.0) * 100.0))
+                calibrated_rate = max(rate_pct + 6, min(38, calibrated_rate))
+                if _synth_edge_attempt(calibrated_rate, pitch_hz):
+                    _decode_to_wav()
+        except Exception:
+            pass
+
     if tmp_mp3.exists():
         tmp_mp3.unlink()
 
@@ -882,8 +910,8 @@ def assign_segment_genders(wav_path: Path, segments: List[dict], voice_gender: s
         base_f0 = 212.0 if seg["gender"] == "female" else 124.0
         f0 = seg.get("f0_hz")
         if f0:
-            # Map original speaker Hz distance smoothly (~55% to keep neural voice ultra-natural)
-            seg["pitch_delta_hz"] = max(-18, min(22, int(round((float(f0) - base_f0) * 0.55))))
+            # Subtle speaker pitch matching (-6..+6 Hz) keeps neural synthesis natural without formant artifacts
+            seg["pitch_delta_hz"] = max(-6, min(6, int(round((float(f0) - base_f0) * 0.20))))
         else:
             seg["pitch_delta_hz"] = 0
 
@@ -1071,14 +1099,54 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
             seg["translated"] = tr
         job["segments"] = segments[:15]
 
-        # Stage 3: Making the new voice (24x parallel for fast long-video rendering)
-        voice_workers = 12 if (req.voice_engine == "gemini" and keys) else 24
-        job.update({"stage": 3, "progress": 55, "message": f"Making the new dubbed voice ({voice_workers}x parallel)..."})
+        # Stage 3: Prepare optional Voice Cloning model / speaker references
+        engine = (req.voice_engine or "edge").strip().lower()
+        clone_voice_id = (getattr(req, "clone_voice_id", "") or "").strip()
+        clone_meta = voice_cloner.get_voice(clone_voice_id) if clone_voice_id and clone_voice_id != "auto" else None
+
+        # Auto-pick matching engine if user uploaded & selected a custom voice without changing engine
+        if clone_meta and engine == "edge":
+            engine = clone_meta.get("engine_hint") or engine
+
+        auto_refs: Dict[str, Path] = {}
+        custom_ref_wav: Optional[Path] = None
+        custom_pt_path: Optional[Path] = None
+
+        if clone_meta:
+            vdir = Path(clone_meta["_dir"])
+            if clone_meta.get("sample_file") and (vdir / clone_meta["sample_file"]).exists():
+                custom_ref_wav = vdir / clone_meta["sample_file"]
+            if clone_meta.get("kind") == "kokoro_pt" and (vdir / clone_meta.get("model_file", "")).exists():
+                custom_pt_path = vdir / clone_meta["model_file"]
+
+        if engine == "chatterbox":
+            if req.target_lang not in voice_cloner.CHATTERBOX_LANGS:
+                job.update({"stage": 3, "progress": 52, "message": f"Chatterbox cloning doesn't cover '{req.target_lang}' yet — using natural Edge Neural..."})
+                engine = "edge"
+            else:
+                cb_ok = voice_cloner.ensure_chatterbox_installed(
+                    progress_cb=lambda m: job.update({"stage": 3, "progress": 51, "message": m})
+                )
+                if cb_ok and custom_ref_wav is None:
+                    job.update({"stage": 3, "progress": 53, "message": "Extracting speaker voices for auto-cloning..."})
+                    auto_refs = voice_cloner.extract_auto_speaker_refs(src_wav_16k, segments, work_dir)
+                elif not cb_ok:
+                    job.update({"stage": 3, "progress": 52, "message": "Chatterbox unavailable on this runtime — using natural Edge Neural..."})
+                    engine = "edge"
+
+        use_seq_clone = engine in ("chatterbox", "kokoro", "rvc")
+        voice_workers = 1 if use_seq_clone else (12 if (engine == "gemini" and keys) else 24)
+        mode_label = (
+            "Voice Clone AI" if engine == "chatterbox"
+            else ("Custom Model" if engine in ("kokoro", "rvc") else f"{voice_workers}x parallel")
+        )
+        job.update({"stage": 3, "progress": 55, "message": f"Making the new dubbed voice ({mode_label})..."})
         key_idx_ref = [0]
         dead_tts_keys: set = set()
         tts_key_lock = threading.Lock()
         total_segs = len(segments)
         seg_results: Dict[int, tuple] = {}
+        use_rubberband = _has_rubberband()
 
         def _wav_dur(wp: Path) -> float:
             try:
@@ -1099,33 +1167,68 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
             parts.append(f"atempo={r:.4f}")
             return ",".join(parts)
 
+        def _time_scale_filter(ratio: float) -> str:
+            # Prefer librubberband with formant preservation for clean natural human timing without metallic grain
+            if use_rubberband and 0.72 <= ratio <= 1.65:
+                return f"rubberband=tempo={ratio:.4f}:formant=preserved:pitchq=quality"
+            return _atempo_chain(ratio)
+
         def _synth_one(idx: int, seg: dict):
             seg_wav = work_dir / f"seg_{idx:03d}.wav"
             seg_gender = seg.get("gender", "male")
             expressive = bool(getattr(req, "expressive_dub", True))
-            used_gemini = False
-            if req.voice_engine == "gemini" and keys and len(dead_tts_keys) < len(keys):
-                used_gemini = tts_gemini_segment(
-                    seg["translated"], req.target_lang, seg_gender, keys, key_idx_ref, seg_wav,
-                    seg=seg, expressive=expressive, dead_keys=dead_tts_keys, key_lock=tts_key_lock,
-                )
-            if not used_gemini:
-                tts_edge_segment(
-                    seg["translated"], req.target_lang, seg_gender, seg_wav,
-                    seg=seg, expressive=expressive,
-                )
-
             orig_dur = max(0.35, float(seg["end"]) - float(seg["start"]))
             hard_slot = max(0.30, (float(segments[idx + 1]["start"]) - float(seg["start"]) - 0.015) if idx + 1 < total_segs else (duration - float(seg["start"])))
             target_dur = min(orig_dur, hard_slot)
+
+            done_tts = False
+            if engine == "chatterbox":
+                ref_w = custom_ref_wav or auto_refs.get(seg_gender) or auto_refs.get("default")
+                if ref_w:
+                    done_tts = voice_cloner.tts_chatterbox_segment(
+                        seg["translated"], req.target_lang, ref_w, seg_wav,
+                        emotion=seg.get("emotion", "neutral"),
+                    )
+            elif engine == "kokoro":
+                done_tts = voice_cloner.tts_kokoro_segment(
+                    seg["translated"], req.target_lang, seg_gender, seg_wav, pt_path=custom_pt_path,
+                )
+            elif engine == "rvc" and clone_meta:
+                base_wav = work_dir / f"seg_{idx:03d}_rvcbase.wav"
+                tts_edge_segment(
+                    seg["translated"], req.target_lang, seg_gender, base_wav,
+                    seg=seg, expressive=expressive, target_dur=target_dur,
+                )
+                done_tts = voice_cloner.convert_rvc_pth(base_wav, clone_meta, seg_wav)
+                if not done_tts and custom_ref_wav and req.target_lang in voice_cloner.CHATTERBOX_LANGS:
+                    done_tts = voice_cloner.tts_chatterbox_segment(
+                        seg["translated"], req.target_lang, custom_ref_wav, seg_wav,
+                        emotion=seg.get("emotion", "neutral"),
+                    )
+                if not done_tts and base_wav.exists():
+                    base_wav.replace(seg_wav)
+                    done_tts = True
+                base_wav.unlink(missing_ok=True)
+            elif engine == "gemini" and keys and len(dead_tts_keys) < len(keys):
+                done_tts = tts_gemini_segment(
+                    seg["translated"], req.target_lang, seg_gender, keys, key_idx_ref, seg_wav,
+                    seg=seg, expressive=expressive, dead_keys=dead_tts_keys, key_lock=tts_key_lock,
+                )
+
+            if not done_tts:
+                tts_edge_segment(
+                    seg["translated"], req.target_lang, seg_gender, seg_wav,
+                    seg=seg, expressive=expressive, target_dur=target_dur,
+                )
+
             seg_dur = _wav_dur(seg_wav)
 
-            # Match exact original spoken duration per segment so audio & video never drift out of sync
+            # Match exact original spoken duration per segment cleanly using formant-preserving rubberband / light tempo
             if seg_dur > target_dur + 0.02:
-                tempo = min(2.8, seg_dur / target_dur)
+                tempo = min(2.2, seg_dur / target_dur)
                 fitted = work_dir / f"seg_{idx:03d}_fit.wav"
                 fade_st = max(0.05, target_dur - 0.015)
-                af = f"{_atempo_chain(tempo)},atrim=0:{target_dur:.4f},afade=t=out:st={fade_st:.4f}:d=0.015"
+                af = f"{_time_scale_filter(tempo)},atrim=0:{target_dur:.4f},afade=t=out:st={fade_st:.4f}:d=0.015"
                 subprocess.run(
                     ["ffmpeg", "-y", "-v", "error", "-threads", "1", "-i", str(seg_wav), "-af", af, "-ar", "48000", "-ac", "2", str(fitted)],
                     check=True,
@@ -1133,12 +1236,11 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
                 )
                 seg_wav = fitted
             elif seg_dur < target_dur - 0.06 and seg_dur > 0.25:
-                # Gently expand short translations (down to 0.84x) so phrasing aligns cleanly with original clip length
-                tempo = max(0.84, seg_dur / target_dur)
+                tempo = max(0.88, seg_dur / target_dur)
                 if tempo < 0.96:
                     fitted = work_dir / f"seg_{idx:03d}_fit.wav"
                     subprocess.run(
-                        ["ffmpeg", "-y", "-v", "error", "-threads", "1", "-i", str(seg_wav), "-af", _atempo_chain(tempo), "-ar", "48000", "-ac", "2", str(fitted)],
+                        ["ffmpeg", "-y", "-v", "error", "-threads", "1", "-i", str(seg_wav), "-af", _time_scale_filter(tempo), "-ar", "48000", "-ac", "2", str(fitted)],
                         check=True,
                         timeout=30,
                     )
@@ -1534,6 +1636,38 @@ async def stream_bgm_preset(preset_id: str):
     if not path or not path.exists():
         raise HTTPException(status_code=404, detail="BGM track not found")
     return FileResponse(path=str(path), media_type="audio/mpeg", headers={"Accept-Ranges": "bytes"})
+
+
+@app.get("/api/voice/list")
+async def list_cloned_voices():
+    return {
+        "voices": voice_cloner.list_voices(),
+        "runtime": voice_cloner.check_clone_status(),
+    }
+
+
+@app.post("/api/voice/upload")
+async def upload_cloned_voice(request: Request):
+    raw_name = urllib.parse.unquote(request.headers.get("X-File-Name", "voice.wav"))
+    voice_name = urllib.parse.unquote(request.headers.get("X-Voice-Name", "")).strip()
+    gender_hint = request.headers.get("X-Voice-Gender", "auto").strip().lower()
+    data = await request.body()
+    if len(data) > 260 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Voice model/sample must be under 260 MB.")
+    try:
+        meta = voice_cloner.save_uploaded_voice(data, raw_name, name=voice_name, gender_hint=gender_hint)
+        return meta
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Could not save voice: {exc}")
+
+
+@app.delete("/api/voice/{voice_id}")
+async def delete_cloned_voice(voice_id: str):
+    if not voice_cloner.delete_voice(voice_id):
+        raise HTTPException(status_code=404, detail="Saved voice not found.")
+    return {"ok": True}
 
 
 @app.post("/api/dub/local")
