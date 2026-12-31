@@ -124,6 +124,7 @@ def wait_for_local_dns(url: str, timeout_s: int = 30) -> bool:
 def build_remote_script(whisper_model: str, include_keys: bool) -> str:
     files_b64 = {
         "app.py": base64.b64encode((BASE_DIR / "app.py").read_bytes()).decode("ascii"),
+        "narration_engine.py": base64.b64encode((BASE_DIR / "narration_engine.py").read_bytes()).decode("ascii"),
         "voice_cloner.py": base64.b64encode((BASE_DIR / "voice_cloner.py").read_bytes()).decode("ascii"),
         "yt_packaging.py": base64.b64encode((BASE_DIR / "yt_packaging.py").read_bytes()).decode("ascii"),
         "youtube_uploader.py": base64.b64encode((BASE_DIR / "youtube_uploader.py").read_bytes()).decode("ascii"),

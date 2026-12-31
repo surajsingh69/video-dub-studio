@@ -30,6 +30,7 @@ def _configure_cache_env() -> None:
     os.environ["HUGGINGFACE_HUB_CACHE"] = str(HF_CACHE_DIR)
     os.environ["TORCH_HOME"] = str(TORCH_CACHE_DIR)
     os.environ["PIP_CACHE_DIR"] = str(PIP_CACHE_DIR)
+    os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
 
 
 _configure_cache_env()
@@ -58,6 +59,8 @@ _CHATTERBOX_MODEL = None
 _CHATTERBOX_MONO = None
 _KOKORO_LOCK = threading.Lock()
 _KOKORO_PIPELINES: Dict[str, object] = {}
+_PARLER_LOCK = threading.Lock()
+_PARLER_BUNDLE = None
 
 
 def _wav_duration(wav_path: Path) -> float:
@@ -513,9 +516,96 @@ def tts_kokoro_segment(
             [
                 "ffmpeg", "-y", "-v", "error", "-threads", "1",
                 "-i", str(raw_wav),
-                "-af", "highpass=f=75,silenceremove=start_periods=1:start_threshold=-48dB,areverse,silenceremove=start_periods=1:start_duration=0.02:start_threshold=-48dB,areverse",
+                "-af", (
+                    "highpass=f=75,"
+                    "silenceremove=start_periods=1:start_threshold=-50dB,"
+                    "areverse,silenceremove=start_periods=1:start_duration=0.025:start_threshold=-50dB,areverse,"
+                    "volume=6dB,acompressor=threshold=-18dB:ratio=1.6:attack=15:release=140:makeup=1.2,alimiter=limit=0.95"
+                ),
                 "-ar", "48000", "-ac", "2",
                 str(out_wav),
+            ],
+            check=True,
+            timeout=25,
+        )
+        raw_wav.unlink(missing_ok=True)
+        return out_wav.exists() and out_wav.stat().st_size > 200
+    except Exception:
+        return False
+
+
+def tts_indic_parler_segment(
+    text: str,
+    target_lang: str,
+    out_wav: Path,
+    emotion: str = "neutral",
+    speaker: str = "Aman",
+) -> bool:
+    """Stickman Hindi signature narrator via Indic Parler-TTS on GPU when parler_tts is installed."""
+    if target_lang not in ("hi", "mr", "bn", "ta", "te", "ur"):
+        return False
+    clean_text = (text or "").strip()
+    if not any(ch.isalnum() for ch in clean_text):
+        return False
+    if not importlib.util.find_spec("parler_tts"):
+        return False
+    _configure_cache_env()
+    global _PARLER_BUNDLE
+    try:
+        import soundfile as sf
+        import torch
+
+        if not torch.cuda.is_available():
+            return False
+
+        emo_prompts = {
+            "excitement": f"{speaker} speaks in an upbeat, lively, energetic tone with clear studio clarity.",
+            "sadness": f"{speaker} speaks in a soft, gentle, poignant tone with expressive warmth and clear audio.",
+            "fear": f"{speaker} speaks in a quiet, uneasy, tense tone with careful pauses and crisp audio.",
+            "suspense": f"{speaker} speaks slowly in an atmospheric, suspenseful storytelling tone with studio clarity.",
+            "anger": f"{speaker} speaks in a firm, intense, serious tone with commanding clarity.",
+            "surprise": f"{speaker} speaks with sudden wonder and disbelief in a natural conversational tone.",
+            "whispering": f"{speaker} speaks in a very soft, hushed, close conversational tone with clear audio.",
+            "dramatic_emphasis": f"{speaker} speaks in a deep, measured, dramatic storytelling tone with natural pauses.",
+        }
+        desc = emo_prompts.get(
+            emotion,
+            f"{speaker} speaks in a relaxed, warm, conversational storytelling tone with varied natural intonation and clear studio clarity.",
+        )
+
+        with _PARLER_LOCK:
+            if _PARLER_BUNDLE is None:
+                from parler_tts import ParlerTTSForConditionalGeneration
+                from transformers import AutoTokenizer
+
+                model_id = "ai4bharat/indic-parler-tts"
+                tok = AutoTokenizer.from_pretrained(model_id)
+                desc_tok = AutoTokenizer.from_pretrained(model_id)
+                mdl = ParlerTTSForConditionalGeneration.from_pretrained(model_id).to("cuda")
+                _PARLER_BUNDLE = (mdl, tok, desc_tok)
+
+            mdl, tok, desc_tok = _PARLER_BUNDLE
+            torch.manual_seed(11)
+            inp = desc_tok(desc, return_tensors="pt").to("cuda")
+            prm = tok(clean_text, return_tensors="pt").to("cuda")
+            with torch.inference_mode():
+                gen = mdl.generate(
+                    input_ids=inp.input_ids,
+                    attention_mask=inp.attention_mask,
+                    prompt_input_ids=prm.input_ids,
+                    prompt_attention_mask=prm.attention_mask,
+                )
+            audio_np = gen.cpu().numpy().squeeze()
+            sr = int(mdl.config.sampling_rate)
+
+        raw_wav = out_wav.with_name(f"{out_wav.stem}_ipraw.wav")
+        sf.write(str(raw_wav), audio_np, sr, subtype="PCM_16")
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error", "-threads", "1",
+                "-i", str(raw_wav),
+                "-af", "highpass=f=75,silenceremove=start_periods=1:start_threshold=-48dB,areverse,silenceremove=start_periods=1:start_duration=0.025:start_threshold=-48dB,areverse",
+                "-ar", "48000", "-ac", "2", str(out_wav),
             ],
             check=True,
             timeout=25,

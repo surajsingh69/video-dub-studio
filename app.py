@@ -21,6 +21,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+import narration_engine
 import voice_cloner
 import youtube_uploader
 import yt_packaging
@@ -87,9 +88,6 @@ os.environ["TMPDIR"] = str(TEMP_DIR)
 os.environ["HF_HOME"] = str(CACHE_DIR / "hf_cache")
 os.environ["HUGGINGFACE_HUB_CACHE"] = str(CACHE_DIR / "hf_cache")
 os.environ["TORCH_HOME"] = str(CACHE_DIR / "torch_cache")
-os.environ["HF_HOME"] = str(CACHE_DIR / "huggingface")
-os.environ["HUGGINGFACE_HUB_CACHE"] = str(CACHE_DIR / "huggingface")
-os.environ["TORCH_HOME"] = str(CACHE_DIR / "torch")
 
 app = FastAPI(title="Video Dubbing Studio")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -188,7 +186,8 @@ class StartDubRequest(BaseModel):
     upload_id: str
     target_lang: str = "hi"
     voice_gender: str = "male"  # auto | male | female
-    voice_engine: str = "edge"  # edge | chatterbox | kokoro | rvc | gemini
+    voice_engine: str = "edge"  # edge | stickman | chatterbox | kokoro | rvc | gemini
+    narration_profile: str = "storytelling"  # storytelling | horror | drama | documentary | explainer | cinematic
     clone_voice_id: str = ""  # "" | "auto" | uploaded voice_id
     bg_mode: str = "keep"  # keep | remove
     burn_subtitles: bool = False
@@ -322,36 +321,21 @@ def _needs_retranslation(orig: str, translated: str, target_lang: str) -> bool:
     return False
 
 
-_VALID_EMOTIONS = {"neutral", "dramatic", "excited", "tense", "angry", "sad", "whisper", "hopeful"}
+_VALID_EMOTIONS = set(narration_engine.ALL_EMOTIONS)
 
 
-def _infer_line_emotion(orig: str, tr: str, seg: Optional[dict] = None) -> str:
-    """Combine text punctuation/keywords with acoustic intensity & pitch spread to infer emotion."""
-    t = (orig or "").lower()
-    tr_s = (tr or "").strip()
-    rel_db = float((seg or {}).get("rel_db", 0.0) or 0.0)
-    f0_spread = float((seg or {}).get("f0_spread", 18.0) or 18.0)
-    pace = float((seg or {}).get("pace_wps", 2.5) or 2.5)
-
-    if rel_db <= -4.5:
-        return "whisper"
-    if any(w in t for w in ("scream", "kill", "die", "bastard", "shut up", "damn", "hate", "never!", "get out")) or (
-        (t.endswith("!") or tr_s.endswith("!")) and rel_db >= 2.0
-    ):
-        return "angry"
-    if t.endswith("!") or tr_s.endswith("!") or f0_spread >= 32.0 or rel_db >= 2.8:
-        return "excited"
-    if any(w in t for w in ("sorry", "cry", "tears", "alone", "lost", "missed", "forgive", "dead", "pain")):
-        return "sad"
-    if "?" in t or "?" in tr_s or any(w in t for w in ("careful", "shadow", "dark", "quiet", "danger", "suddenly", "system", "warning")):
-        return "tense"
-    if "..." in orig or pace <= 1.7:
-        return "dramatic"
-    return "neutral"
+def _infer_line_emotion(orig: str, tr: str, seg: Optional[dict] = None, profile_id: str = "storytelling") -> str:
+    """Infer one of 11 narration emotions using context, semantics, and acoustic speaker cues."""
+    return narration_engine._infer_context_emotion(tr or orig, orig=orig, seg=seg, profile_id=profile_id)
 
 
-def translate_segments_batch(segments: List[dict], target_lang: str, keys: List[str]) -> List[str]:
-    """Translate timed speech segments with acting emotion & dubbing-script rhythm, plus verification retry."""
+def translate_segments_batch(
+    segments: List[dict],
+    target_lang: str,
+    keys: List[str],
+    profile_id: str = "storytelling",
+) -> List[str]:
+    """Translate timed speech segments with contextual 11-emotion tagging & dubbing rhythm."""
     lang_name = LANG_CONFIG.get(target_lang, {}).get("name", "Hindi")
     texts = [s["text"].strip() for s in segments]
     if not texts:
@@ -379,13 +363,14 @@ def translate_segments_batch(segments: List[dict], target_lang: str, keys: List[
         chunk_texts = [t for _, t in chunk_items]
         with ThreadPoolExecutor(max_workers=5) as gpool:
             trs = list(gpool.map(_google_translate_one, chunk_texts))
-        emos = [_infer_line_emotion(t, tr, segments[orig_i]) for (orig_i, t), tr in zip(chunk_items, trs)]
+        emos = [(_infer_line_emotion(t, tr, segments[orig_i], profile_id), False) for (orig_i, t), tr in zip(chunk_items, trs)]
         return trs, emos
 
     batch_size = 30
     indexed_texts = list(enumerate(texts))
     chunks = [indexed_texts[i : i + batch_size] for i in range(0, len(indexed_texts), batch_size)]
     dead_keys: set = set()
+    emo_choices = ", ".join(narration_engine.ALL_EMOTIONS)
 
     def _translate_one_batch(batch_idx: int, chunk_items: List[tuple]) -> tuple:
         if keys:
@@ -399,11 +384,11 @@ def translate_segments_batch(segments: List[dict], target_lang: str, keys: List[
                 for i, (orig_i, txt) in enumerate(chunk_items)
             }
             prompt = (
-                f"You are an expert voice-acting & dubbing script adapter for storytelling and manhwa videos. "
-                f"For EVERY numbered entry (which gives target speaking length 'dur', recommended 'max_chars', and original 'line'):\n"
-                f"1. Translate naturally into spoken, emotional {lang_name} that sounds vivid and human when acted aloud, staying near or under 'max_chars' characters so the voice actor speaks at a natural pace matching 'dur' without rushing.\n"
-                f"2. Fix obvious speech-recognition typos if clear from context, keep expressive punctuation (! ? ... ,), and NEVER leave English lines untranslated except character names or RPG ranks (like S-Rank).\n"
-                f"3. Tag each line's acting delivery 'emotion' as ONE of: neutral, dramatic, excited, tense, angry, sad, whisper, hopeful.\n"
+                f"You are an expert voice-acting & YouTube narration director (profile: {profile_id}). "
+                f"Read ALL numbered lines together to grasp the story context. For EVERY entry ('dur', 'max_chars', 'line'):\n"
+                f"1. Translate naturally into spoken, conversational {lang_name} sounding vivid when told aloud, staying near or under 'max_chars' so pacing feels effortless and unhurried.\n"
+                f"2. Fix obvious transcription typos from context, keep natural breathing punctuation (, ... ? !), never add stage directions like [pause] or *sigh*, and keep character names / RPG ranks intact.\n"
+                f"3. Tag each sentence's context emotion as ONE of: {emo_choices}.\n"
                 f"Return ONLY a JSON object mapping \"0\"..\"{len(chunk_items) - 1}\" to {{\"text\": \"...\", \"emotion\": \"...\"}}:\n"
                 + json.dumps(indexed, ensure_ascii=False)
             )
@@ -440,22 +425,24 @@ def translate_segments_batch(segments: List[dict], target_lang: str, keys: List[
                                 item = parsed.get(str(i))
                                 if isinstance(item, dict):
                                     tval = str(item.get("text") or "").strip()
-                                    eval_s = str(item.get("emotion") or "").strip().lower()
+                                    eval_raw = str(item.get("emotion") or "").strip().lower()
                                 else:
                                     tval = str(item or "").strip()
-                                    eval_s = ""
+                                    eval_raw = ""
                                 if not tval:
                                     valid = False
                                     break
-                                if eval_s not in _VALID_EMOTIONS:
-                                    eval_s = _infer_line_emotion(orig_t, tval, segments[orig_i])
-                                out_trs.append(tval)
-                                out_emos.append(eval_s)
+                                norm_e = narration_engine.normalize_emotion(eval_raw, fallback="") if eval_raw else ""
+                                from_ai = norm_e in _VALID_EMOTIONS
+                                if not from_ai:
+                                    norm_e = _infer_line_emotion(orig_t, tval, segments[orig_i], profile_id)
+                                out_trs.append(narration_engine.clean_narration_text(tval, lang=target_lang))
+                                out_emos.append((norm_e, from_ai))
                             if valid:
                                 return out_trs, out_emos
                         elif isinstance(parsed, list) and len(parsed) == len(chunk_items):
-                            out_trs = [str(x.get("text") if isinstance(x, dict) else x).strip() or orig for x, (_, orig) in zip(parsed, chunk_items)]
-                            out_emos = [_infer_line_emotion(orig, tr, segments[orig_i]) for (orig_i, orig), tr in zip(chunk_items, out_trs)]
+                            out_trs = [narration_engine.clean_narration_text(str(x.get("text") if isinstance(x, dict) else x).strip() or orig, lang=target_lang) for x, (_, orig) in zip(parsed, chunk_items)]
+                            out_emos = [(_infer_line_emotion(orig, tr, segments[orig_i], profile_id), False) for (orig_i, orig), tr in zip(chunk_items, out_trs)]
                             return out_trs, out_emos
                     except urllib.error.HTTPError as he:
                         if he.code in (401, 403):
@@ -496,60 +483,34 @@ def translate_segments_batch(segments: List[dict], target_lang: str, keys: List[
                 emotions[idx] = cemo
             else:
                 gtr = _google_translate_one(texts[idx], sl="en")
-                results[idx] = gtr
-                emotions[idx] = _infer_line_emotion(texts[idx], gtr, segments[idx])
+                results[idx] = narration_engine.clean_narration_text(gtr, lang=target_lang)
+                emotions[idx] = (_infer_line_emotion(texts[idx], gtr, segments[idx], profile_id), False)
 
-    for seg, emo in zip(segments, emotions):
-        # Keep acoustic whisper if speaker is genuinely much quieter than normal
+    for seg, (emo, from_ai) in zip(segments, emotions):
         if seg.get("acoustic_emotion") == "whisper":
-            seg["emotion"] = "whisper"
+            seg["emotion"] = "whispering"
+            seg["emotion_from_ai"] = False
         elif emo == "neutral" and seg.get("acoustic_emotion") in _VALID_EMOTIONS:
             seg["emotion"] = seg["acoustic_emotion"]
+            seg["emotion_from_ai"] = False
         else:
-            seg["emotion"] = emo
+            seg["emotion"] = narration_engine.normalize_emotion(emo)
+            seg["emotion_from_ai"] = bool(from_ai)
 
     return results
 
 
-def _trim_silence_af() -> str:
-    return (
-        "silenceremove=start_periods=1:start_threshold=-48dB,"
-        "areverse,silenceremove=start_periods=1:start_duration=0.025:start_threshold=-48dB,areverse"
-    )
-
-
-_EMOTION_DELIVERY = {
-    "neutral":  {"pitch_hz": 0,  "rate_pct": 1,  "gain_db": 0.0,  "dir": "natural, warm, clear storyteller"},
-    "dramatic": {"pitch_hz": -2, "rate_pct": -4, "gain_db": 0.6,  "dir": "cinematic, grounded gravitas with natural pauses"},
-    "excited":  {"pitch_hz": 4,  "rate_pct": 6,  "gain_db": 1.2,  "dir": "energetic, amazed, bright excitement"},
-    "tense":    {"pitch_hz": -2, "rate_pct": 2,  "gain_db": 0.4,  "dir": "urgent, suspenseful, gripped tension"},
-    "angry":    {"pitch_hz": -2, "rate_pct": 5,  "gain_db": 1.4,  "dir": "intense, fierce, forceful determination"},
-    "sad":      {"pitch_hz": -4, "rate_pct": -6, "gain_db": -1.4, "dir": "soft, heartbroken, aching sorrow"},
-    "whisper":  {"pitch_hz": -3, "rate_pct": -7, "gain_db": -2.8, "dir": "quiet, hushed, close secretive whisper"},
-    "hopeful":  {"pitch_hz": 3,  "rate_pct": 0,  "gain_db": 0.4,  "dir": "warm, inspiring, heartfelt hope"},
-}
-
-
 def _voice_artist_af(seg: Optional[dict], base_sr: int = 48000, shift_pitch: bool = False, expressive: bool = True) -> str:
-    """Build clean, warm studio vocal mastering FFmpeg filter without synthetic pitch/metallic artifacts."""
-    trim = _trim_silence_af()
-    if not expressive or not seg:
-        return f"{trim},highpass=f=75"
-    emo = seg.get("emotion", "neutral")
-    spec = _EMOTION_DELIVERY.get(emo, _EMOTION_DELIVERY["neutral"])
-    rel_db = float(seg.get("rel_db", 0.0) or 0.0)
-    gain_db = max(-3.5, min(2.2, rel_db * 0.35 + spec["gain_db"]))
-
-    chain = [trim]
-    if emo == "whisper":
-        chain.append("highpass=f=135")
-    else:
-        chain.append("highpass=f=75")
-
-    chain.append("acompressor=threshold=-18dB:ratio=1.55:attack=14:release=140:makeup=1.1")
-    if abs(gain_db) >= 0.3:
-        chain.append(f"volume={gain_db:.2f}dB")
-    return ",".join(chain)
+    """Delegate broadcast vocal mastering to narration_engine."""
+    plan = (seg or {}).get("tts_plan") if seg else None
+    if plan is None and seg:
+        plan = narration_engine.compute_tts_plan(
+            seg.get("translated") or seg.get("text") or "",
+            seg.get("emotion", "neutral"),
+            profile_id=seg.get("narration_profile", "storytelling"),
+            seg=seg,
+        )
+    return narration_engine.build_broadcast_voice_af(plan, expressive=expressive)
 
 
 def tts_gemini_segment(
@@ -568,15 +529,15 @@ def tts_gemini_segment(
         return False
     if dead_keys is not None and len(dead_keys) >= len(keys):
         return False
-    emo = (seg or {}).get("emotion", "neutral")
+    emo_norm = narration_engine.normalize_emotion((seg or {}).get("emotion", "neutral"))
+    emo_dir = narration_engine._EMOTION_PARAMS.get(emo_norm, narration_engine._EMOTION_PARAMS["neutral"])["dir"]
     if gender == "female":
-        voice_name = "Aoede" if emo in ("sad", "hopeful", "dramatic") else ("Leda" if emo == "whisper" else "Kore")
+        voice_name = "Aoede" if emo_norm in ("sadness", "curiosity", "dramatic_emphasis") else ("Leda" if emo_norm == "whispering" else "Kore")
     else:
-        voice_name = "Fenrir" if emo in ("angry", "excited", "tense") else ("Charon" if emo in ("dramatic", "sad", "whisper") else "Puck")
+        voice_name = "Fenrir" if emo_norm in ("anger", "excitement", "surprise", "suspense") else ("Charon" if emo_norm in ("dramatic_emphasis", "sadness", "whispering", "fear", "seriousness") else "Puck")
 
     lang_name = LANG_CONFIG.get(target_lang, {}).get("name", "Hindi")
     if expressive and seg:
-        spec = _EMOTION_DELIVERY.get(emo, _EMOTION_DELIVERY["neutral"])
         f0 = float(seg.get("f0_hz") or (210.0 if gender == "female" else 125.0))
         reg = (
             "deep resonant baritone" if gender == "male" and f0 < 112
@@ -586,10 +547,10 @@ def tts_gemini_segment(
         )
         prompt = (
             f"Perform this line in {lang_name} as an elite professional voice-acting dubbing artist.\n"
-            f"Acting mood: {spec['dir']}.\n"
+            f"Acting mood: {emo_dir}.\n"
             f"Vocal pitch register: {reg}.\n"
             f"Match genuine human emotion, natural breaths, and dramatic timing — never read flatly.\n"
-            f"Line: {text}"
+            f"Line: {narration_engine.clean_narration_text(text, lang=target_lang)}"
         )
     else:
         prompt = f"Read the line aloud in {lang_name} as a natural, clear video narrator:\n{text}"
@@ -697,104 +658,28 @@ def tts_edge_segment(
     seg: Optional[dict] = None,
     expressive: bool = True,
     target_dur: Optional[float] = None,
+    profile_id: str = "storytelling",
 ):
-    import edge_tts
-
-    clean_text = (text or "").strip()
-    if not any(ch.isalnum() for ch in clean_text):
-        _write_silence_wav(out_wav, 0.35)
-        return
-
     cfg = LANG_CONFIG.get(target_lang, LANG_CONFIG["en"])
     voice = cfg["female"] if gender == "female" else cfg["male"]
-    tmp_mp3 = out_wav.with_suffix(".mp3")
-
-    emo = (seg or {}).get("emotion", "neutral")
-    spec = _EMOTION_DELIVERY.get(emo, _EMOTION_DELIVERY["neutral"])
-    pitch_hz = 0
-    rate_pct = 2
-    if expressive and seg:
-        base_delta = int(round(float(seg.get("pitch_delta_hz", 0) or 0)))
-        # Keep neural pitch shifts subtle (-6..+6 Hz) so voices retain natural human formants
-        pitch_hz = max(-6, min(6, base_delta + spec["pitch_hz"]))
-        pace_wps = float(seg.get("pace_wps", 2.5) or 2.5)
-        pace_adj = int(round((pace_wps - 2.5) * 3.0))
-        rate_pct = max(-10, min(12, spec["rate_pct"] + max(-4, min(6, pace_adj))))
-
-    def _synth_edge_attempt(r_pct: int, p_hz: int) -> bool:
-        r_arg = f"{r_pct:+d}%"
-        p_arg = f"{p_hz:+d}Hz"
-
-        async def _run(include_pitch: bool):
-            kwargs = {"rate": r_arg}
-            if include_pitch and abs(p_hz) >= 2:
-                kwargs["pitch"] = p_arg
-            coro = edge_tts.Communicate(clean_text, voice, **kwargs).save(str(tmp_mp3))
-            await asyncio.wait_for(coro, timeout=18.0)
-
-        for attempt in range(3):
-            loop = asyncio.new_event_loop()
-            try:
-                # Edge neural sometimes rejects standalone pitch changes; retry cleanly with rate-only if attempt 0 fails
-                loop.run_until_complete(_run(include_pitch=(attempt == 0 and expressive)))
-                if tmp_mp3.exists() and tmp_mp3.stat().st_size > 100:
-                    return True
-            except Exception:
-                time.sleep(0.45 * (attempt + 1))
-            finally:
-                loop.close()
-        return False
-
-    ok = _synth_edge_attempt(rate_pct, pitch_hz)
-    if not ok:
-        try:
-            tts_google_fallback(clean_text, target_lang, tmp_mp3)
-            ok = tmp_mp3.exists() and tmp_mp3.stat().st_size > 100
-        except Exception:
-            ok = False
-
-    if not ok:
-        # Never abort a full long-video dub because one noisy line failed TTS
-        _write_silence_wav(out_wav, 0.35)
-        if tmp_mp3.exists():
-            tmp_mp3.unlink()
-        return
-
-    af_chain = _voice_artist_af(seg, base_sr=24000, shift_pitch=False, expressive=expressive)
-
-    def _decode_to_wav():
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-v", "error",
-                "-threads", "1",
-                "-i", str(tmp_mp3),
-                "-af", af_chain,
-                "-ar", "48000", "-ac", "2",
-                str(out_wav),
-            ],
-            check=True,
-            timeout=25,
+    plan = (seg or {}).get("tts_plan") if seg else None
+    if plan is None:
+        plan = narration_engine.compute_tts_plan(
+            text or "",
+            (seg or {}).get("emotion", "neutral"),
+            profile_id=profile_id or (seg or {}).get("narration_profile", "storytelling"),
+            seg=seg,
+            lang=target_lang,
         )
-
-    _decode_to_wav()
-
-    # If the translated line ran noticeably longer than target_dur, adapt Edge Neural's native speaking rate
-    # instead of forcing heavy FFmpeg time compression (which creates metallic/robotic distortion).
-    if target_dur and target_dur >= 0.45 and out_wav.exists():
-        try:
-            with wave.open(str(out_wav), "rb") as wchk:
-                cur_dur = wchk.getnframes() / float(wchk.getframerate() or 48000)
-            if cur_dur > target_dur * 1.14:
-                needed_scale = cur_dur / max(0.35, target_dur * 0.98)
-                calibrated_rate = int(round(((1.0 + rate_pct / 100.0) * needed_scale - 1.0) * 100.0))
-                calibrated_rate = max(rate_pct + 6, min(38, calibrated_rate))
-                if _synth_edge_attempt(calibrated_rate, pitch_hz):
-                    _decode_to_wav()
-        except Exception:
-            pass
-
-    if tmp_mp3.exists():
-        tmp_mp3.unlink()
+    narration_engine.synthesize_edge_segment(
+        text,
+        voice=voice,
+        target_lang=target_lang,
+        out_wav=out_wav,
+        plan=plan,
+        expressive=expressive,
+        target_dur=target_dur,
+    )
 
 
 def _analyze_segment_acoustics_yin(pcm_bytes: bytes, sr: int) -> dict:
@@ -1092,20 +977,31 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
         segments = merge_close_segments(segments)
         assign_segment_genders(src_wav_16k, segments, req.voice_gender)
 
-        job.update({"progress": 48, "message": f"Translating {len(segments)} spoken line(s)..."})
+        profile_id = narration_engine.normalize_profile(getattr(req, "narration_profile", "storytelling"))
+        job.update({"progress": 48, "message": f"Translating & analyzing emotion for {len(segments)} line(s)..."})
         keys = get_gemini_keys()
-        translated = translate_segments_batch(segments, req.target_lang, keys)
-        for seg, tr in zip(segments, translated):
-            seg["translated"] = tr
+        translated = translate_segments_batch(segments, req.target_lang, keys, profile_id=profile_id)
+        plans = narration_engine.analyze_narration_script(
+            translated,
+            profile_id=profile_id,
+            lang=req.target_lang,
+            orig_lines=[s.get("text", "") for s in segments],
+            segments_meta=segments,
+        )
+        for seg, tr, pl in zip(segments, translated, plans):
+            seg["translated"] = pl["text"] or tr
+            seg["emotion"] = pl["emotion"]
+            seg["narration_profile"] = profile_id
+            seg["tts_plan"] = pl
         job["segments"] = segments[:15]
 
-        # Stage 3: Prepare optional Voice Cloning model / speaker references
+        # Stage 3: Prepare optional Voice Cloning / Stickman / Human Narration engine
         engine = (req.voice_engine or "edge").strip().lower()
         clone_voice_id = (getattr(req, "clone_voice_id", "") or "").strip()
         clone_meta = voice_cloner.get_voice(clone_voice_id) if clone_voice_id and clone_voice_id != "auto" else None
 
         # Auto-pick matching engine if user uploaded & selected a custom voice without changing engine
-        if clone_meta and engine == "edge":
+        if clone_meta and engine in ("edge", "stickman"):
             engine = clone_meta.get("engine_hint") or engine
 
         auto_refs: Dict[str, Path] = {}
@@ -1134,11 +1030,12 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
                     job.update({"stage": 3, "progress": 52, "message": "Chatterbox unavailable on this runtime — using natural Edge Neural..."})
                     engine = "edge"
 
-        use_seq_clone = engine in ("chatterbox", "kokoro", "rvc")
+        use_seq_clone = engine in ("chatterbox", "kokoro", "rvc", "stickman")
         voice_workers = 1 if use_seq_clone else (12 if (engine == "gemini" and keys) else 24)
         mode_label = (
-            "Voice Clone AI" if engine == "chatterbox"
-            else ("Custom Model" if engine in ("kokoro", "rvc") else f"{voice_workers}x parallel")
+            "Stickman Narration" if engine == "stickman"
+            else ("Voice Clone AI" if engine == "chatterbox"
+            else ("Custom Model" if engine in ("kokoro", "rvc") else f"{voice_workers}x parallel"))
         )
         job.update({"stage": 3, "progress": 55, "message": f"Making the new dubbed voice ({mode_label})..."})
         key_idx_ref = [0]
@@ -1182,7 +1079,19 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
             target_dur = min(orig_dur, hard_slot)
 
             done_tts = False
-            if engine == "chatterbox":
+            if engine == "stickman":
+                # Stickman signature: Kokoro (am_michael) for English, Indic Parler (Aman) on GPU for Hindi,
+                # cleanly falling back to upgraded Human-Paced Edge Neural Studio (Madhur / Christopher).
+                if req.target_lang == "en":
+                    done_tts = voice_cloner.tts_kokoro_segment(
+                        seg["translated"], req.target_lang, seg_gender, seg_wav, speed=1.0,
+                    )
+                elif req.target_lang in ("hi", "mr", "bn", "ta", "te", "ur"):
+                    done_tts = voice_cloner.tts_indic_parler_segment(
+                        seg["translated"], req.target_lang, seg_wav,
+                        emotion=seg.get("emotion", "neutral"), speaker="Aman",
+                    )
+            elif engine == "chatterbox":
                 ref_w = custom_ref_wav or auto_refs.get(seg_gender) or auto_refs.get("default")
                 if ref_w:
                     done_tts = voice_cloner.tts_chatterbox_segment(
@@ -1191,13 +1100,13 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
                     )
             elif engine == "kokoro":
                 done_tts = voice_cloner.tts_kokoro_segment(
-                    seg["translated"], req.target_lang, seg_gender, seg_wav, pt_path=custom_pt_path,
+                    seg["translated"], req.target_lang, seg_gender, seg_wav, pt_path=custom_pt_path, speed=1.0,
                 )
             elif engine == "rvc" and clone_meta:
                 base_wav = work_dir / f"seg_{idx:03d}_rvcbase.wav"
                 tts_edge_segment(
                     seg["translated"], req.target_lang, seg_gender, base_wav,
-                    seg=seg, expressive=expressive, target_dur=target_dur,
+                    seg=seg, expressive=expressive, target_dur=target_dur, profile_id=profile_id,
                 )
                 done_tts = voice_cloner.convert_rvc_pth(base_wav, clone_meta, seg_wav)
                 if not done_tts and custom_ref_wav and req.target_lang in voice_cloner.CHATTERBOX_LANGS:
@@ -1218,7 +1127,7 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
             if not done_tts:
                 tts_edge_segment(
                     seg["translated"], req.target_lang, seg_gender, seg_wav,
-                    seg=seg, expressive=expressive, target_dur=target_dur,
+                    seg=seg, expressive=expressive, target_dur=target_dur, profile_id=profile_id,
                 )
 
             seg_dur = _wav_dur(seg_wav)
@@ -1295,6 +1204,7 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
                     pcm_data = pcm_data[: max_seg_frames * bytes_per_frame]
                     n_frames = max_seg_frames
                 if n_frames > 0:
+                    pcm_data = narration_engine._apply_micro_fades_pcm(pcm_data, sr=sr, fade_ms=10)
                     wf.writeframes(pcm_data)
                     duck_intervals.append((cursor_frames, cursor_frames + n_frames))
                     cursor_frames += n_frames
@@ -1668,6 +1578,36 @@ async def delete_cloned_voice(voice_id: str):
     if not voice_cloner.delete_voice(voice_id):
         raise HTTPException(status_code=404, detail="Saved voice not found.")
     return {"ok": True}
+
+
+@app.get("/api/narration/profiles")
+async def get_narration_profiles():
+    return {
+        "profiles": narration_engine.list_profiles(),
+        "emotions": list(narration_engine.ALL_EMOTIONS),
+    }
+
+
+@app.post("/api/narration/synthesize")
+async def synthesize_narration_script_endpoint(request: Request):
+    """Synthesize a standalone multi-sentence YouTube narration script with 11-emotion human phrasing."""
+    body = await request.json()
+    script = (body.get("script") or "").strip()
+    if not script:
+        raise HTTPException(status_code=400, detail="Script text is required.")
+    target_lang = (body.get("target_lang") or "hi").strip().lower()
+    gender = "female" if body.get("voice_gender") == "female" else "male"
+    profile_id = narration_engine.normalize_profile(body.get("narration_profile", "storytelling"))
+    expressive = bool(body.get("expressive_dub", True))
+    cfg = LANG_CONFIG.get(target_lang, LANG_CONFIG["en"])
+    voice = cfg["female"] if gender == "female" else cfg["male"]
+    nar_id = uuid.uuid4().hex[:10]
+    out_wav = OUTPUTS_DIR / f"narration_{nar_id}.wav"
+    res = narration_engine.synthesize_narration_script(
+        script, voice=voice, target_lang=target_lang, out_wav=out_wav, profile_id=profile_id, expressive=expressive,
+    )
+    res["download_url"] = f"/api/dub/download/narration_{nar_id}.wav"
+    return res
 
 
 @app.post("/api/dub/local")

@@ -151,7 +151,8 @@
           <button type="button" id="genderMaleBtn" onclick="setGender('male')" class="btn-choice active flex-1 py-2 rounded-xl text-xs">Male</button>
           <button type="button" id="genderFemaleBtn" onclick="setGender('female')" class="btn-choice flex-1 py-2 rounded-xl text-xs">Female</button>
           <select id="voiceEngine" onchange="onVoiceEngineChange()" class="rounded-xl border border-gray-300 px-2.5 py-2 text-xs font-semibold bg-white">
-            <option value="edge" selected>Natural Free (Edge Neural • ∞)</option>
+            <option value="edge" selected>Human Storyteller (Edge Neural • ∞)</option>
+            <option value="stickman">Stickman Voice (Kokoro Michael / Aman / Madhur)</option>
             <option value="chatterbox">Voice Clone AI (Chatterbox • Sample/Auto)</option>
             <option value="kokoro">Custom Voice Tensor (.pt / Kokoro)</option>
             <option value="rvc">Custom RVC Voice Model (.pth)</option>
@@ -161,10 +162,18 @@
         <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
           <label class="flex items-center gap-2 cursor-pointer select-none">
             <input id="expressiveDubToggle" type="checkbox" checked class="accent-amber-600 rounded" />
-            <span><i class="fas fa-masks-theater text-amber-600 mr-1"></i><strong>Voice Artist Mode</strong> — warm human phrasing, emotion &amp; sync</span>
+            <span><i class="fas fa-masks-theater text-amber-600 mr-1"></i><strong>Human Emotion Mode</strong></span>
           </label>
+          <select id="narrationProfile" class="rounded-lg border border-amber-300 bg-white px-2 py-1 text-[11px] font-semibold text-gray-800" title="YouTube narration pacing & emotion style">
+            <option value="storytelling" selected>Profile: Storytelling</option>
+            <option value="horror">Profile: Horror (Suspense)</option>
+            <option value="drama">Profile: Drama (Expressive)</option>
+            <option value="documentary">Profile: Documentary</option>
+            <option value="explainer">Profile: Explainer (Upbeat)</option>
+            <option value="cinematic">Profile: Cinematic</option>
+          </select>
           <button type="button" onclick="toggleVoiceCloneDrawer()" class="text-amber-700 hover:text-amber-900 font-bold underline">
-            <i class="fas fa-microphone-lines mr-1"></i>Clone / Upload Model
+            <i class="fas fa-microphone-lines mr-1"></i>Clone / Model
           </button>
         </div>
         <div id="voiceClonePanel" class="hidden rounded-xl border border-amber-200 bg-amber-50/60 p-2.5 space-y-2 text-xs">
@@ -1248,7 +1257,10 @@
         const engine = document.getElementById('voiceEngine').value;
         if (engine === 'edge') {
           document.getElementById('keysBannerText').innerText =
-            '∞ Natural Free Mode active (Edge Neural + native pace sync) — unlimited human-paced dubbing with zero daily limits!';
+            '∞ Human Storyteller active (Edge Neural + 11-emotion cadence & profile pacing) — unlimited natural dubbing!';
+        } else if (engine === 'stickman') {
+          document.getElementById('keysBannerText').innerText =
+            '🎬 Stickman Voice active — Kokoro (Michael) for English, Indic Parler (Aman GPU) / Studio Madhur for Hindi.';
         } else if (engine === 'chatterbox') {
           document.getElementById('keysBannerText').innerText =
             '🎙️ Voice Clone AI active — clones speakers from your uploaded voice sample or original video (caches models on D: drive).';
@@ -1626,6 +1638,7 @@
           target_lang: document.getElementById('targetLang').value,
           voice_gender: voiceGender,
           voice_engine: document.getElementById('voiceEngine').value,
+          narration_profile: document.getElementById('narrationProfile')?.value || 'storytelling',
           clone_voice_id: document.getElementById('cloneVoiceSelect')?.value || 'auto',
           bg_mode: bgMode,
           audio_only: uploadedAudioOnly,
