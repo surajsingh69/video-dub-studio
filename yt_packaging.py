@@ -246,8 +246,8 @@ def refine_visual_thumb_prompt(
         if clean:
             parts.append({"inlineData": {"mimeType": "image/jpeg", "data": clean}})
     body = {"contents": [{"parts": parts}], "generationConfig": {"temperature": 0.25}}
-    for key in gemini_keys[:8]:
-        for g_model in ("gemini-3-flash-preview", "gemini-2.5-flash-lite", "gemini-flash-latest"):
+    for key in gemini_keys[:10]:
+        for g_model in ("gemini-3.1-flash-lite-preview", "gemini-flash-latest", "gemini-3-flash-preview"):
             try:
                 req = urllib.request.Request(
                     f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent",
@@ -260,8 +260,9 @@ def refine_visual_thumb_prompt(
                 if len(refined) >= 25:
                     return refined
             except urllib.error.HTTPError as he:
-                if he.code in (401, 403, 429):
+                if he.code in (401, 403):
                     break
+                continue
             except Exception:
                 continue
     return base_prompt
@@ -330,10 +331,9 @@ def generate_youtube_packaging(
             if key in dead_keys:
                 continue
             for g_model in (
-                "gemini-3-flash-preview",
-                "gemini-2.5-flash-lite",
                 "gemini-3.1-flash-lite-preview",
                 "gemini-flash-latest",
+                "gemini-3-flash-preview",
             ):
                 try:
                     req = urllib.request.Request(
@@ -404,8 +404,6 @@ def generate_youtube_packaging(
                 except urllib.error.HTTPError as he:
                     if he.code in (401, 403):
                         dead_keys.add(key)
-                        break
-                    if he.code == 429:
                         break
                     continue
                 except Exception:

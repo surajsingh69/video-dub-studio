@@ -187,7 +187,7 @@ def get_whisper_model(force_cpu: bool = False):
 class StartDubRequest(BaseModel):
     upload_id: str
     target_lang: str = "hi"
-    voice_gender: str = "auto"  # auto | male | female
+    voice_gender: str = "male"  # auto | male | female
     voice_engine: str = "edge"  # edge | chatterbox | kokoro | rvc | gemini
     clone_voice_id: str = ""  # "" | "auto" | uploaded voice_id
     bg_mode: str = "keep"  # keep | remove
@@ -417,10 +417,9 @@ def translate_segments_batch(segments: List[dict], target_lang: str, keys: List[
                 if key in dead_keys:
                     continue
                 for g_model in (
-                    "gemini-3-flash-preview",
-                    "gemini-2.5-flash-lite",
                     "gemini-3.1-flash-lite-preview",
                     "gemini-flash-latest",
+                    "gemini-3-flash-preview",
                 ):
                     try:
                         req = urllib.request.Request(
@@ -461,8 +460,6 @@ def translate_segments_batch(segments: List[dict], target_lang: str, keys: List[
                     except urllib.error.HTTPError as he:
                         if he.code in (401, 403):
                             dead_keys.add(key)
-                            break
-                        if he.code == 429:
                             break
                         continue
                     except Exception:
@@ -605,13 +602,14 @@ def tts_gemini_segment(
         },
     }
 
-    af_chain = _voice_artist_af(seg, base_sr=24000, shift_pitch=expressive, expressive=expressive)
+    af_chain = _voice_artist_af(seg, base_sr=24000, shift_pitch=False, expressive=expressive)
     tried = 0
     n_keys = len(keys)
     start_idx = key_idx_ref[0]
+    max_tries = min(n_keys, 6)
     for offset in range(n_keys):
-        if tried >= 3:
-            # Avoid burning minutes retrying dead keys on one segment; fall back fast to Edge Neural
+        if tried >= max_tries:
+            # Avoid blocking a whole video if all keys are rate-limited; fall back to Edge Neural
             break
         k = keys[(start_idx + offset) % n_keys]
         if dead_keys is not None and k in dead_keys:
@@ -623,7 +621,7 @@ def tts_gemini_segment(
                 data=json.dumps(body).encode("utf-8"),
                 headers={"Content-Type": "application/json", "x-goog-api-key": k},
             )
-            with urllib.request.urlopen(req, timeout=14) as resp:
+            with urllib.request.urlopen(req, timeout=26) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             pcm = b""
             for part in data["candidates"][0]["content"]["parts"]:
@@ -650,19 +648,21 @@ def tts_gemini_segment(
                 )
                 return out_wav.exists() and out_wav.stat().st_size > 100
         except urllib.error.HTTPError as he:
-            if dead_keys is not None and he.code in (400, 401, 403, 404, 429):
+            # Only permanently blacklist invalid/no-free-tier keys (401/403/404), NOT rate-limits or slow timeouts
+            if dead_keys is not None and he.code in (401, 403, 404):
                 if key_lock:
                     with key_lock:
                         dead_keys.add(k)
                 else:
                     dead_keys.add(k)
         except Exception:
-            if dead_keys is not None:
-                if key_lock:
-                    with key_lock:
-                        dead_keys.add(k)
-                else:
-                    dead_keys.add(k)
+            pass
+        # Advance cursor past failed/timed-out key so subsequent segments start on healthy keys
+        if key_lock:
+            with key_lock:
+                key_idx_ref[0] = (start_idx + offset + 1) % n_keys
+        else:
+            key_idx_ref[0] = (start_idx + offset + 1) % n_keys
     return False
 
 

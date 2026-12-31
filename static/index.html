@@ -147,8 +147,8 @@
           <span class="font-bold text-gray-900">Voice style</span>
         </div>
         <div class="flex flex-wrap gap-2">
-          <button type="button" id="genderAutoBtn" onclick="setGender('auto')" class="btn-choice active flex-1 py-2 px-2 rounded-xl text-xs whitespace-nowrap" title="Automatically matches male and female speakers">Auto (Match)</button>
-          <button type="button" id="genderMaleBtn" onclick="setGender('male')" class="btn-choice flex-1 py-2 rounded-xl text-xs">Male</button>
+          <button type="button" id="genderAutoBtn" onclick="setGender('auto')" class="btn-choice flex-1 py-2 px-2 rounded-xl text-xs whitespace-nowrap" title="Automatically matches male and female speakers">Auto (Match)</button>
+          <button type="button" id="genderMaleBtn" onclick="setGender('male')" class="btn-choice active flex-1 py-2 rounded-xl text-xs">Male</button>
           <button type="button" id="genderFemaleBtn" onclick="setGender('female')" class="btn-choice flex-1 py-2 rounded-xl text-xs">Female</button>
           <select id="voiceEngine" onchange="onVoiceEngineChange()" class="rounded-xl border border-gray-300 px-2.5 py-2 text-xs font-semibold bg-white">
             <option value="edge" selected>Natural Free (Edge Neural • ∞)</option>
@@ -504,7 +504,7 @@
     let lastBlobFile = null;
     let _ffInstance = null;
     let _ffMountedDir = false;
-    let voiceGender = 'auto';
+    let voiceGender = 'male';
     let bgMode = 'keep';
     let captionBlurBand = 'off';
     let bgmUploadId = '';
