@@ -1383,11 +1383,38 @@
             description: document.getElementById('ytDescInput').value,
             tags: document.getElementById('ytTagsInput').value,
             privacy_status: document.getElementById('ytPrivacy').value,
-            publish_at
+            publish_at,
+            async_upload: true
           })
         });
-        const d = await res.json();
+        let d = await res.json();
         if (!res.ok) throw new Error(d.detail || 'YouTube upload failed');
+        if (d.async_upload) {
+          let errStreak = 0;
+          while (true) {
+            await new Promise(r => setTimeout(r, 1500));
+            try {
+              const jr = await fetch(`/api/dub/jobs/${currentJobId}`, { cache: 'no-store' });
+              if (!jr.ok) throw new Error(`HTTP ${jr.status}`);
+              errStreak = 0;
+              const job = await jr.json();
+              if (job.yt_upload_message) {
+                btn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> <span>${job.yt_upload_message}</span>`;
+              }
+              if (job.yt_upload_status === 'done' && job.youtube_upload) {
+                d = job.youtube_upload;
+                break;
+              }
+              if (job.yt_upload_status === 'error') {
+                throw new Error(job.yt_upload_error || job.yt_upload_message || 'YouTube upload failed');
+              }
+            } catch (pErr) {
+              if (pErr.message && !pErr.message.startsWith('HTTP') && pErr.name !== 'TypeError') throw pErr;
+              errStreak++;
+              if (errStreak >= 12) throw pErr;
+            }
+          }
+        }
         resEl.innerHTML = `Uploaded to YouTube (${d.privacy_status})! <a href="${d.url}" target="_blank" class="underline font-bold">${d.url}</a>`;
         resEl.classList.remove('hidden');
       } catch (err) {
@@ -1499,10 +1526,31 @@
       currentJobId = data.job_id;
 
       if (pollTimer) clearInterval(pollTimer);
+      let pollBusy = false;
+      let pollMisses = 0;
       pollTimer = setInterval(async () => {
-        const jr = await fetch(`/api/dub/jobs/${data.job_id}`);
-        if (!jr.ok) return;
-        const job = await jr.json();
+        if (pollBusy) return;
+        pollBusy = true;
+        try {
+          const jr = await fetch(`/api/dub/jobs/${data.job_id}`, { cache: 'no-store' });
+          if (jr.status === 404) {
+            clearInterval(pollTimer);
+            btn.disabled = false;
+            document.getElementById('startDubLabel').innerText = 'Convert Video Language';
+            return alert('Dubbing session expired on the server (Kaggle restarted or timed out). Please refresh the page and click Convert again.');
+          }
+          if (!jr.ok) {
+            pollMisses++;
+            if (pollMisses >= 12) {
+              clearInterval(pollTimer);
+              btn.disabled = false;
+              document.getElementById('startDubLabel').innerText = 'Convert Video Language';
+              alert('Lost connection to server while dubbing (HTTP ' + jr.status + ').');
+            }
+            return;
+          }
+          pollMisses = 0;
+          const job = await jr.json();
         const pct = job.progress || 0;
         document.getElementById('progressBar').style.width = `${pct}%`;
         document.getElementById('progressMsg').innerText = `${job.message || 'Processing'} · ${pct}%`;
@@ -1591,6 +1639,17 @@
           btn.disabled = false;
           document.getElementById('startDubLabel').innerText = 'Convert Video Language';
           alert(job.message || 'Dubbing failed');
+        }
+        } catch (pollErr) {
+          pollMisses++;
+          if (pollMisses >= 15) {
+            clearInterval(pollTimer);
+            btn.disabled = false;
+            document.getElementById('startDubLabel').innerText = 'Convert Video Language';
+            alert('Network connection lost while waiting for server.');
+          }
+        } finally {
+          pollBusy = false;
         }
       }, 1200);
     }

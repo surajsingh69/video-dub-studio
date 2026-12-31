@@ -201,6 +201,7 @@ def upload_dubbed_to_youtube(
     privacy_status: str = "private",
     publish_at_iso: Optional[str] = None,
     thumbnail_path: Optional[Path] = None,
+    progress_cb=None,
 ) -> dict:
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
@@ -243,15 +244,26 @@ def upload_dubbed_to_youtube(
         },
         "status": status_obj,
     }
-    media = MediaFileUpload(str(video_path), mimetype="video/mp4", chunksize=4 * 1024 * 1024, resumable=True)
+    media = MediaFileUpload(str(video_path), mimetype="video/mp4", chunksize=8 * 1024 * 1024, resumable=True)
     req = yt.videos().insert(part="snippet,status", body=body, media_body=media)
     resp = None
-    while resp is None:
-        _, resp = req.next_chunk()
+    try:
+        while resp is None:
+            status, resp = req.next_chunk(num_retries=4)
+            if status and progress_cb:
+                progress_cb(min(95, max(1, int(status.progress() * 95))))
+    finally:
+        try:
+            if getattr(media, "_fd", None):
+                media._fd.close()
+        except Exception:
+            pass
 
     vid_id = resp["id"]
     thumb_uploaded = False
     if thumbnail_path and thumbnail_path.exists():
+        if progress_cb:
+            progress_cb(97)
         try:
             mime = "image/png" if thumbnail_path.suffix.lower() == ".png" else "image/jpeg"
             yt.thumbnails().set(
@@ -261,6 +273,8 @@ def upload_dubbed_to_youtube(
             thumb_uploaded = True
         except Exception:
             pass
+    if progress_cb:
+        progress_cb(100)
 
     return {
         "video_id": vid_id,

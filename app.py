@@ -670,6 +670,15 @@ def tts_google_fallback(text: str, target_lang: str, out_mp3: Path):
                 f.write(resp.read())
 
 
+def _write_silence_wav(out_wav: Path, dur_s: float = 0.35, sr: int = 48000) -> None:
+    n_frames = max(1, int(round(max(0.1, dur_s) * sr)))
+    with wave.open(str(out_wav), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(b"\x00" * (n_frames * 4))
+
+
 def tts_edge_segment(
     text: str,
     target_lang: str,
@@ -679,6 +688,11 @@ def tts_edge_segment(
     expressive: bool = True,
 ):
     import edge_tts
+
+    clean_text = (text or "").strip()
+    if not any(ch.isalnum() for ch in clean_text):
+        _write_silence_wav(out_wav, 0.35)
+        return
 
     cfg = LANG_CONFIG.get(target_lang, LANG_CONFIG["en"])
     voice = cfg["female"] if gender == "female" else cfg["male"]
@@ -700,9 +714,10 @@ def tts_edge_segment(
 
     async def _run(use_prosody: bool):
         if use_prosody and expressive:
-            await edge_tts.Communicate(text, voice, rate=rate_arg, pitch=pitch_arg).save(str(tmp_mp3))
+            coro = edge_tts.Communicate(clean_text, voice, rate=rate_arg, pitch=pitch_arg).save(str(tmp_mp3))
         else:
-            await edge_tts.Communicate(text, voice, rate="+4%").save(str(tmp_mp3))
+            coro = edge_tts.Communicate(clean_text, voice, rate="+4%").save(str(tmp_mp3))
+        await asyncio.wait_for(coro, timeout=18.0)
 
     last_err = None
     ok = False
@@ -718,16 +733,23 @@ def tts_edge_segment(
                 break
         except Exception as exc:
             last_err = exc
-            time.sleep(0.8 * (attempt + 1))
+            time.sleep(0.5 * (attempt + 1))
         finally:
             loop.close()
 
     if not ok:
         try:
-            tts_google_fallback(text, target_lang, tmp_mp3)
+            tts_google_fallback(clean_text, target_lang, tmp_mp3)
             ok = tmp_mp3.exists() and tmp_mp3.stat().st_size > 100
         except Exception:
-            raise RuntimeError(last_err or "All TTS engines failed to connect.")
+            ok = False
+
+    if not ok:
+        # Never abort a full long-video dub because one noisy line failed TTS
+        _write_silence_wav(out_wav, 0.35)
+        if tmp_mp3.exists():
+            tmp_mp3.unlink()
+        return
 
     # Edge MP3 decodes at 24kHz natively; apply FFmpeg voice-artist EQ/energy mastering (and pitch shift if fallback ran)
     af_chain = _voice_artist_af(seg, base_sr=24000, shift_pitch=(expressive and not used_edge_prosody), expressive=expressive)
@@ -1107,6 +1129,7 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
                 subprocess.run(
                     ["ffmpeg", "-y", "-v", "error", "-threads", "1", "-i", str(seg_wav), "-af", af, "-ar", "48000", "-ac", "2", str(fitted)],
                     check=True,
+                    timeout=30,
                 )
                 seg_wav = fitted
             elif seg_dur < target_dur - 0.06 and seg_dur > 0.25:
@@ -1117,6 +1140,7 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
                     subprocess.run(
                         ["ffmpeg", "-y", "-v", "error", "-threads", "1", "-i", str(seg_wav), "-af", _atempo_chain(tempo), "-ar", "48000", "-ac", "2", str(fitted)],
                         check=True,
+                        timeout=30,
                     )
                     seg_wav = fitted
             return idx, float(seg["start"]), hard_slot, seg_wav
@@ -1882,6 +1906,7 @@ class YouTubeUploadRequest(BaseModel):
     tags: str = ""
     privacy_status: str = "private"
     publish_at: str = ""
+    async_upload: bool = False
 
 
 FIXED_LOCAL_REDIRECT = "http://127.0.0.1:8001/api/youtube/oauth2callback"
@@ -2009,10 +2034,13 @@ async def youtube_upload(req: YouTubeUploadRequest):
     pub_at = req.publish_at.strip() or None
 
     loop = asyncio.get_running_loop()
-    try:
-        yt_res = await loop.run_in_executor(
-            None,
-            lambda: youtube_uploader.upload_dubbed_to_youtube(
+
+    def _run_yt():
+        try:
+            def _on_prog(pct: int):
+                job.update({"yt_upload_progress": pct, "yt_upload_message": f"Uploading to YouTube... {pct}%"})
+
+            yt_res = youtube_uploader.upload_dubbed_to_youtube(
                 video_path=vid_path,
                 title=title,
                 description=desc,
@@ -2020,12 +2048,47 @@ async def youtube_upload(req: YouTubeUploadRequest):
                 privacy_status=req.privacy_status,
                 publish_at_iso=pub_at,
                 thumbnail_path=thumb_path if (thumb_path and thumb_path.exists()) else None,
-            ),
-        )
-        job["youtube_upload"] = yt_res
-        return yt_res
+                progress_cb=_on_prog,
+            )
+            job.update({
+                "youtube_upload": yt_res,
+                "yt_upload_status": "done",
+                "yt_upload_progress": 100,
+                "yt_upload_message": "Uploaded to YouTube ✓",
+                "yt_upload_error": "",
+            })
+            return yt_res
+        except Exception as exc:
+            msg = str(exc)
+            if "accessNotConfigured" in msg or "has not been used in project" in msg:
+                m_proj = re.search(r"project[= ](\d+)", msg)
+                pid = m_proj.group(1) if m_proj else "your Cloud project"
+                msg = (
+                    f"YouTube Data API v3 is disabled in Google Cloud project {pid}. "
+                    f"Open console.cloud.google.com, select project {pid}, enable 'YouTube Data API v3', wait 1 min, and retry."
+                )
+            job.update({
+                "yt_upload_status": "error",
+                "yt_upload_error": msg,
+                "yt_upload_message": msg,
+            })
+            if not req.async_upload:
+                raise
+
+    if req.async_upload:
+        job.update({
+            "yt_upload_status": "processing",
+            "yt_upload_progress": 1,
+            "yt_upload_message": "Starting YouTube upload... 1%",
+            "yt_upload_error": "",
+        })
+        loop.run_in_executor(None, _run_yt)
+        return {"ok": True, "async_upload": True, "yt_upload_status": "processing"}
+
+    try:
+        return await loop.run_in_executor(None, _run_yt)
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"YouTube upload failed: {exc}")
+        raise HTTPException(status_code=400, detail=f"YouTube upload failed: {job.get('yt_upload_error') or exc}")
 
 
 @app.get("/media/dub/{filename}")
