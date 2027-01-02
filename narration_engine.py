@@ -188,8 +188,11 @@ def clean_narration_text(text: str, lang: str = "en") -> str:
     # Keep ellipsis subtle so Edge TTS pauses slightly without reading dots weirdly
     t = re.sub(r"\.{3,}", "...", t)
 
+    is_cjk = lang in ("zh", "ja", "ko") or bool(re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", t))
     is_hi = lang in ("hi", "mr") or bool(re.search(r"[\u0900-\u097F]", t))
-    if is_hi:
+    if is_cjk:
+        pass
+    elif is_hi:
         for conj in _HI_CONJ:
             t = re.sub(rf"(?<![।,?!;\n])\s+({re.escape(conj)})\b", r", \1", t)
     else:
@@ -391,10 +394,11 @@ def build_broadcast_voice_af(plan: Optional[dict] = None, expressive: bool = Tru
 
 
 def _google_tts_fallback(text: str, lang: str, out_mp3: Path) -> None:
+    tl = "zh-CN" if (lang or "").lower() == "zh" else lang
     chunks = [text[i : i + 180] for i in range(0, len(text), 180)] or [text]
     with open(out_mp3, "wb") as f:
         for ch in chunks:
-            qs = urllib.parse.urlencode({"ie": "UTF-8", "client": "tw-ob", "tl": lang, "q": ch})
+            qs = urllib.parse.urlencode({"ie": "UTF-8", "client": "tw-ob", "tl": tl, "q": ch})
             req = urllib.request.Request(
                 f"https://translate.google.com/translate_tts?{qs}",
                 headers={"User-Agent": "Mozilla/5.0"},

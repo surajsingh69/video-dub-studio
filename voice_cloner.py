@@ -36,7 +36,7 @@ def _configure_cache_env() -> None:
 _configure_cache_env()
 
 AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".ogg", ".flac", ".aac", ".webm"}
-CHATTERBOX_LANGS = {"en", "hi", "es", "fr", "de", "ja", "ko", "ar", "pt"}
+CHATTERBOX_LANGS = {"en", "hi", "es", "fr", "de", "ja", "ko", "ar", "pt", "zh"}
 KOKORO_LANG_CODES = {
     "en": "a",
     "hi": "h",
@@ -44,6 +44,7 @@ KOKORO_LANG_CODES = {
     "fr": "f",
     "ja": "j",
     "pt": "p",
+    "zh": "z",
 }
 KOKORO_DEFAULTS = {
     "en": {"female": "af_heart", "male": "am_michael"},
@@ -52,6 +53,7 @@ KOKORO_DEFAULTS = {
     "fr": {"female": "ff_siwis", "male": "ff_siwis"},
     "ja": {"female": "jf_alpha", "male": "jm_kumo"},
     "pt": {"female": "pf_dora", "male": "pm_alex"},
+    "zh": {"female": "zf_xiaobei", "male": "zm_yunjian"},
 }
 
 _CHATTERBOX_LOCK = threading.Lock()

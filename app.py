@@ -113,6 +113,7 @@ LANG_CONFIG = {
     "ko": {"name": "Korean", "male": "ko-KR-InJoonNeural", "female": "ko-KR-SunHiNeural"},
     "pt": {"name": "Portuguese", "male": "pt-BR-AntonioNeural", "female": "pt-BR-FranciscaNeural"},
     "de": {"name": "German", "male": "de-DE-ConradNeural", "female": "de-DE-KatjaNeural"},
+    "zh": {"name": "Chinese (Mandarin)", "male": "zh-CN-YunxiNeural", "female": "zh-CN-XiaoxiaoNeural"},
 }
 
 
@@ -284,7 +285,20 @@ def probe_media(path: Path) -> dict:
     }
 
 
-_NON_LATIN_LANGS = {"hi", "ur", "ta", "te", "bn", "mr", "ar", "ja", "ko"}
+_NON_LATIN_LANGS = {"hi", "ur", "ta", "te", "bn", "mr", "ar", "ja", "ko", "zh"}
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
+
+
+def _contains_cjk(text: str) -> bool:
+    return bool(_CJK_RE.search(text or ""))
+
+
+def _google_lang_code(code: str) -> str:
+    c = (code or "auto").strip().lower()
+    if c == "zh":
+        return "zh-CN"
+    return c or "auto"
 
 
 def merge_close_segments(segments: List[dict]) -> List[dict]:
@@ -297,10 +311,11 @@ def merge_close_segments(segments: List[dict]) -> List[dict]:
         gap = nxt["start"] - prev["end"]
         comb_dur = nxt["end"] - prev["start"]
         prev_txt = prev["text"].rstrip()
-        ends_sentence = prev_txt.endswith((".", "!", "?", "।", "。", "？", "！"))
+        ends_sentence = prev_txt.endswith((".", "!", "?", "।", "。", "？", "！", "；"))
         if not ends_sentence and gap <= 0.14 and comb_dur <= 5.5 and (len(prev_txt) + len(nxt["text"])) <= 160:
             prev["end"] = nxt["end"]
-            prev["text"] = f"{prev_txt} {nxt['text'].lstrip()}".strip()
+            joiner = "" if (_contains_cjk(prev_txt[-1:]) and _contains_cjk(nxt["text"].lstrip()[:1])) else " "
+            prev["text"] = f"{prev_txt}{joiner}{nxt['text'].lstrip()}".strip()
         else:
             merged.append(dict(nxt))
     return merged
@@ -311,8 +326,17 @@ def _needs_retranslation(orig: str, translated: str, target_lang: str) -> bool:
     tr_s = translated.strip()
     if not tr_s:
         return True
-    if target_lang != "en" and len(orig_s) >= 8 and tr_s.lower() == orig_s.lower():
+    # Catch short & long identical/untranslated strings (especially compact Chinese sentences like '怎么可能')
+    min_same_len = 2 if _contains_cjk(orig_s) else 6
+    if target_lang != "en" and len(orig_s) >= min_same_len and tr_s.lower() == orig_s.lower():
         return True
+    if target_lang == "en" and len(orig_s) >= 2 and _contains_cjk(orig_s) and _contains_cjk(tr_s):
+        return True
+    # Catch untranslated Chinese Hanzi in non-Hanzi target languages (hi/en/ko/es/fr/ar/etc.)
+    if target_lang not in ("zh", "ja") and _contains_cjk(tr_s):
+        cjk_cnt = len(_CJK_RE.findall(tr_s))
+        if cjk_cnt >= 2 or (cjk_cnt >= 1 and len(tr_s) <= 8):
+            return True
     if target_lang in _NON_LATIN_LANGS and len(orig_s) >= 12:
         latin_chars = sum(1 for ch in tr_s if "a" <= ch.lower() <= "z")
         alpha_chars = sum(1 for ch in tr_s if ch.isalpha())
@@ -334,18 +358,25 @@ def translate_segments_batch(
     target_lang: str,
     keys: List[str],
     profile_id: str = "storytelling",
+    source_lang: str = "auto",
 ) -> List[str]:
     """Translate timed speech segments with contextual 11-emotion tagging & dubbing rhythm."""
     lang_name = LANG_CONFIG.get(target_lang, {}).get("name", "Hindi")
     texts = [s["text"].strip() for s in segments]
     if not texts:
         return []
+    g_tl = _google_lang_code(target_lang)
+    detected_sl = _google_lang_code(source_lang)
 
-    def _google_translate_one(t: str, sl: str = "auto") -> str:
+    def _google_translate_one(t: str, sl: str = "") -> str:
+        base_sl = _google_lang_code(sl) if sl else (detected_sl if detected_sl != "auto" else "auto")
+        # If text contains CJK Hanzi, never guess English as source language
+        if _contains_cjk(t) and base_sl in ("en", "auto"):
+            base_sl = "zh-CN"
         for attempt in range(3):
             try:
-                src_lang = sl if attempt == 0 else ("en" if sl == "auto" and target_lang != "en" else sl)
-                qs = urllib.parse.urlencode({"client": "gtx", "sl": src_lang, "tl": target_lang, "dt": "t", "q": t})
+                src_lang = base_sl if attempt == 0 else ("auto" if base_sl != "auto" else ("zh-CN" if _contains_cjk(t) else "auto"))
+                qs = urllib.parse.urlencode({"client": "gtx", "sl": src_lang, "tl": g_tl, "dt": "t", "q": t})
                 req = urllib.request.Request(
                     f"https://translate.googleapis.com/translate_a/single?{qs}",
                     headers={"User-Agent": "Mozilla/5.0"},
@@ -353,7 +384,7 @@ def translate_segments_batch(
                 with urllib.request.urlopen(req, timeout=14) as resp:
                     arr = json.loads(resp.read().decode("utf-8"))
                 translated = "".join(c[0] for c in arr[0] if c and c[0]).strip()
-                if translated:
+                if translated and not _needs_retranslation(t, translated, target_lang):
                     return translated
             except Exception:
                 time.sleep(0.35 * (attempt + 1))
@@ -374,7 +405,7 @@ def translate_segments_batch(
 
     def _translate_one_batch(batch_idx: int, chunk_items: List[tuple]) -> tuple:
         if keys:
-            cps = 6.5 if target_lang in ("ja", "ko") else (13.0 if target_lang in ("hi", "mr", "bn", "ta", "te", "ur", "ar") else 14.5)
+            cps = 5.5 if target_lang in ("zh", "ja", "ko") else (13.0 if target_lang in ("hi", "mr", "bn", "ta", "te", "ur", "ar") else 14.5)
             indexed = {
                 str(i): {
                     "dur": f"{max(0.4, float(segments[orig_i]['end']) - float(segments[orig_i]['start'])):.1f}s",
@@ -386,8 +417,8 @@ def translate_segments_batch(
             prompt = (
                 f"You are an expert voice-acting & YouTube narration director (profile: {profile_id}). "
                 f"Read ALL numbered lines together to grasp the story context. For EVERY entry ('dur', 'max_chars', 'line'):\n"
-                f"1. Translate naturally into spoken, conversational {lang_name} sounding vivid when told aloud, staying near or under 'max_chars' so pacing feels effortless and unhurried.\n"
-                f"2. Fix obvious transcription typos from context, keep natural breathing punctuation (, ... ? !), never add stage directions like [pause] or *sigh*, and keep character names / RPG ranks intact.\n"
+                f"1. Translate EVERY line accurately from its original language (Chinese/English/Japanese/etc.) into spoken, conversational {lang_name} sounding vivid when told aloud, staying near or under 'max_chars' so pacing feels effortless.\n"
+                f"2. Fix obvious transcription typos from context, keep natural breathing punctuation (, ... ? !), never add stage directions like [pause] or *sigh*, and NEVER leave ANY line or Chinese/source characters untranslated.\n"
                 f"3. Tag each sentence's context emotion as ONE of: {emo_choices}.\n"
                 f"Return ONLY a JSON object mapping \"0\"..\"{len(chunk_items) - 1}\" to {{\"text\": \"...\", \"emotion\": \"...\"}}:\n"
                 + json.dumps(indexed, ensure_ascii=False)
@@ -476,15 +507,33 @@ def translate_segments_batch(
     ]
     if missed_indices:
         missed_items = [(idx, texts[idx]) for idx in missed_indices]
+        # Force individual Google Translate / retry so every single Chinese/foreign line gets translated cleanly
         retried_trs, retried_emos = _translate_one_batch(99, missed_items)
         for idx, cand, cemo in zip(missed_indices, retried_trs, retried_emos):
             if not _needs_retranslation(texts[idx], cand, target_lang):
                 results[idx] = cand
                 emotions[idx] = cemo
             else:
-                gtr = _google_translate_one(texts[idx], sl="en")
-                results[idx] = narration_engine.clean_narration_text(gtr, lang=target_lang)
-                emotions[idx] = (_infer_line_emotion(texts[idx], gtr, segments[idx], profile_id), False)
+                gtr = _google_translate_one(texts[idx])
+                if not _needs_retranslation(texts[idx], gtr, target_lang):
+                    results[idx] = narration_engine.clean_narration_text(gtr, lang=target_lang)
+                else:
+                    # Strip lingering untranslated CJK spans cleanly if partial translation exists
+                    cleaned_gtr = _CJK_RE.sub("", gtr).strip() if target_lang not in ("zh", "ja") else gtr
+                    results[idx] = narration_engine.clean_narration_text(cleaned_gtr or gtr, lang=target_lang)
+                emotions[idx] = (_infer_line_emotion(texts[idx], results[idx], segments[idx], profile_id), False)
+
+    # Final safety guard: never send raw Chinese/CJK characters to non-CJK Edge Neural voices (prevents NoAudioReceived silent gaps)
+    if target_lang not in ("zh", "ja"):
+        for idx, tr in enumerate(results):
+            if _contains_cjk(tr):
+                gtr = _google_translate_one(texts[idx], sl="zh-CN")
+                if gtr and not _contains_cjk(gtr):
+                    results[idx] = narration_engine.clean_narration_text(gtr, lang=target_lang)
+                else:
+                    stripped = _CJK_RE.sub("", tr).strip()
+                    if stripped:
+                        results[idx] = stripped
 
     for seg, (emo, from_ai) in zip(segments, emotions):
         if seg.get("acoustic_emotion") == "whisper":
@@ -901,25 +950,29 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
         except Exception:
             whisper_input = str(src_wav_16k)
 
+        detected_src_lang = ["auto"]
+
         def _run_transcribe(mdl, vad: bool):
             beam = 2 if _WHISPER_IS_CUDA else 1
-            raw_s, _ = mdl.transcribe(
+            raw_s, info = mdl.transcribe(
                 whisper_input,
                 beam_size=beam,
                 best_of=1,
                 word_timestamps=True,
                 vad_filter=vad,
                 vad_parameters={
-                    "threshold": 0.28,
-                    "min_speech_duration_ms": 110,
-                    "min_silence_duration_ms": 300,
-                    "speech_pad_ms": 120,
+                    "threshold": 0.24,
+                    "min_speech_duration_ms": 90,
+                    "min_silence_duration_ms": 260,
+                    "speech_pad_ms": 140,
                 } if vad else None,
                 condition_on_previous_text=False,
-                no_speech_threshold=0.8 if vad else 0.85,
-                log_prob_threshold=-1.5,
-                compression_ratio_threshold=2.6,
+                no_speech_threshold=0.88 if vad else 0.92,
+                log_prob_threshold=-1.8,
+                compression_ratio_threshold=2.8,
             )
+            if getattr(info, "language", None):
+                detected_src_lang[0] = str(info.language)
             out_segs = []
             last_ui_t = 0.0
             for s in raw_s:
@@ -980,7 +1033,9 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
         profile_id = narration_engine.normalize_profile(getattr(req, "narration_profile", "storytelling"))
         job.update({"progress": 48, "message": f"Translating & analyzing emotion for {len(segments)} line(s)..."})
         keys = get_gemini_keys()
-        translated = translate_segments_batch(segments, req.target_lang, keys, profile_id=profile_id)
+        translated = translate_segments_batch(
+            segments, req.target_lang, keys, profile_id=profile_id, source_lang=detected_src_lang[0],
+        )
         plans = narration_engine.analyze_narration_script(
             translated,
             profile_id=profile_id,
@@ -1138,22 +1193,34 @@ def process_dub_job_sync(job_id: str, src_path: Path, req: StartDubRequest):
                 fitted = work_dir / f"seg_{idx:03d}_fit.wav"
                 fade_st = max(0.05, target_dur - 0.015)
                 af = f"{_time_scale_filter(tempo)},atrim=0:{target_dur:.4f},afade=t=out:st={fade_st:.4f}:d=0.015"
-                subprocess.run(
-                    ["ffmpeg", "-y", "-v", "error", "-threads", "1", "-i", str(seg_wav), "-af", af, "-ar", "48000", "-ac", "2", str(fitted)],
-                    check=True,
-                    timeout=30,
-                )
-                seg_wav = fitted
-            elif seg_dur < target_dur - 0.06 and seg_dur > 0.25:
-                tempo = max(0.88, seg_dur / target_dur)
-                if tempo < 0.96:
-                    fitted = work_dir / f"seg_{idx:03d}_fit.wav"
+                try:
                     subprocess.run(
-                        ["ffmpeg", "-y", "-v", "error", "-threads", "1", "-i", str(seg_wav), "-af", _time_scale_filter(tempo), "-ar", "48000", "-ac", "2", str(fitted)],
+                        ["ffmpeg", "-y", "-v", "error", "-threads", "1", "-i", str(seg_wav), "-af", af, "-ar", "48000", "-ac", "2", str(fitted)],
                         check=True,
                         timeout=30,
                     )
                     seg_wav = fitted
+                except Exception:
+                    fallback_af = f"{_atempo_chain(tempo)},atrim=0:{target_dur:.4f},afade=t=out:st={fade_st:.4f}:d=0.015"
+                    subprocess.run(
+                        ["ffmpeg", "-y", "-v", "error", "-threads", "1", "-i", str(seg_wav), "-af", fallback_af, "-ar", "48000", "-ac", "2", str(fitted)],
+                        check=True,
+                        timeout=30,
+                    )
+                    seg_wav = fitted
+            elif seg_dur < target_dur - 0.06 and seg_dur > 0.25:
+                tempo = max(0.88, seg_dur / target_dur)
+                if tempo < 0.96:
+                    fitted = work_dir / f"seg_{idx:03d}_fit.wav"
+                    try:
+                        subprocess.run(
+                            ["ffmpeg", "-y", "-v", "error", "-threads", "1", "-i", str(seg_wav), "-af", _time_scale_filter(tempo), "-ar", "48000", "-ac", "2", str(fitted)],
+                            check=True,
+                            timeout=30,
+                        )
+                        seg_wav = fitted
+                    except Exception:
+                        pass
             return idx, float(seg["start"]), hard_slot, seg_wav
 
         done_cnt = 0
